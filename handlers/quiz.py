@@ -1245,6 +1245,28 @@ async def quiz_student_entry(message: Message, state: FSMContext) -> None:
     await _render_student_folder(message, None)
 
 
+@router.message(F.text == "إيقاف الاختبار")
+async def quiz_student_stop_btn(message: Message, state: FSMContext) -> None:
+    user_id = message.from_user.id
+    sess = _ACTIVE_SESSIONS.get(user_id)
+    if sess:
+        done = sess["index"]
+        score = sess["score"]
+        _cleanup_session(user_id)
+        await message.answer(f"تم إيقاف الاختبار. أجبت على {done} سؤال (صحيح: {score}).")
+    else:
+        await message.answer("لا يوجد اختبار نشط حالياً.")
+
+    data = await state.get_data()
+    fid = data.get("folder_id")
+    if user_id in settings.admin_ids or await is_admin_user(user_id):
+        await state.set_state(QuizAdminState.browsing)
+        await _render_admin_folder(message, fid)
+    else:
+        await state.set_state(QuizStudentState.browsing)
+        await _render_student_folder(message, fid)
+
+
 @router.message(QuizStudentState.browsing, F.text.in_(_BACK_TEXTS))
 async def quiz_student_back(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
@@ -1476,6 +1498,13 @@ async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
     builder.adjust(2)
 
     await bot.send_message(chat_id, text, reply_markup=builder.as_markup())
+    # Restore folder keyboard at the bottom after quiz ends
+    folder_id = sess.get("folder_id")
+    folders = await get_quiz_folders(folder_id)
+    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    is_adm = user_id in settings.admin_ids or await is_admin_user(user_id)
+    back_kb = _quiz_admin_kb(folders, quizzes) if is_adm else _quiz_student_kb(folders, quizzes)
+    await bot.send_message(chat_id, "يمكنك اختيار كويز آخر أو الضغط على رجوع:", reply_markup=back_kb)
 
 
 async def _start_quiz_session(
@@ -1549,6 +1578,7 @@ async def _start_quiz_session(
 
     _ACTIVE_SESSIONS[user_id] = {
         "quiz_id": quiz.id,
+        "folder_id": quiz.folder_id,
         "title": quiz.title,
         "chat_id": chat_id,
         "questions": questions,
@@ -1565,14 +1595,15 @@ async def _start_quiz_session(
         "timeout_task": None,
     }
 
-    stop_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="إنهاء الكويز", callback_data="qrun:stop")]
-    ])
+    stop_reply_kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="إيقاف الاختبار")]],
+        resize_keyboard=True,
+    )
     await bot.send_message(
         chat_id,
         f"بدأ الكويز: <b>{html_mod.escape(quiz.title)}</b> ({len(questions)} سؤال)\n"
-        "أجب على كل سؤال ليظهر لك التصحيح وينتقل تلقائياً للتالي:",
-        reply_markup=stop_kb,
+        "أجب على كل سؤال ليظهر لك التصحيح وينتقل تلقائياً للتالي، أو اضغط «إيقاف الاختبار» بالأسفل للخروج في أي وقت:",
+        reply_markup=stop_reply_kb,
     )
     await _send_next_poll(bot, user_id)
 
