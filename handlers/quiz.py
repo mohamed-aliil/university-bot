@@ -70,6 +70,7 @@ router = Router()
 _ACTIVE_SESSIONS: dict[int, dict[str, Any]] = {}
 _POLL_TO_USER: dict[str, int] = {}
 _USER_PREFS: dict[int, dict[str, Any]] = {}  # {user_id: {"shuffle": bool, "timer": int}}
+_JSON_BUFFERS: dict[int, dict[str, Any]] = {}  # Reassemble Telegram-split long JSON pastes
 _BOT_USERNAME_CACHE: str | None = None
 
 _TIMER_CYCLE = [0, 30, 45, 60, 90]
@@ -451,36 +452,21 @@ async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
 
 @router.message(QuizAdminState.waiting_json, AdminFilter(), F.text == "🔙 رجوع")
 async def quiz_admin_import_cancel(message: Message, state: FSMContext) -> None:
+    buf = _JSON_BUFFERS.pop(message.from_user.id, None)
+    if buf and buf.get("task") and not buf["task"].done():
+        buf["task"].cancel()
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.waiting_json, AdminFilter())
-async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None:
-    raw_text = ""
-    if message.document:
-        doc = message.document
-        if doc.file_size and doc.file_size > 2 * 1024 * 1024:
-            await message.answer("❌ حجم الملف كبير جداً (الحد الأقصى 2MB).")
-            return
-        buf = io.BytesIO()
-        try:
-            await message.bot.download(doc, destination=buf)
-            raw_text = buf.getvalue().decode("utf-8-sig", errors="replace")
-        except Exception as e:
-            logger.exception("Failed to download JSON document: %s", e)
-            await message.answer("❌ تعذر قراءة الملف. تأكد أنه ملف نصي/JSON صالح.")
-            return
-    elif message.text:
-        raw_text = message.text
-    else:
-        await message.answer("❌ أرسل ملف `.json` أو نص JSON مباشرة.")
-        return
-
+async def _process_quiz_json_payload(message: Message, state: FSMContext, raw_text: str) -> None:
     parsed_quizzes, warnings, err = parse_quiz_json(raw_text)
     if err:
-        await message.answer(f"❌ <b>خطأ في ملف JSON:</b>\n{html_mod.escape(err)}\n\nأصلح الخطأ وأرسله مجدداً (أو اضغط 🔙 رجوع).")
+        await message.answer(
+            f"❌ <b>خطأ في ملف JSON:</b>\n{html_mod.escape(err)}\n\n"
+            "أصلح الخطأ وأرسله مجدداً (أو أرسله كملف <code>.json</code>، أو اضغط 🔙 رجوع)."
+        )
         return
 
     total_qs = sum(len(qz["questions"]) for qz in parsed_quizzes)
@@ -526,6 +512,79 @@ async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None
     builder.adjust(1)
 
     await message.answer("\n".join(preview_lines), reply_markup=builder.as_markup())
+
+
+@router.message(QuizAdminState.waiting_json, AdminFilter())
+async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None:
+    uid = message.from_user.id
+
+    if message.document:
+        # Clear any pending text buffer
+        old = _JSON_BUFFERS.pop(uid, None)
+        if old and old.get("task") and not old["task"].done():
+            old["task"].cancel()
+        doc = message.document
+        if doc.file_size and doc.file_size > 2 * 1024 * 1024:
+            await message.answer("❌ حجم الملف كبير جداً (الحد الأقصى 2MB).")
+            return
+        buf = io.BytesIO()
+        try:
+            await message.bot.download(doc, destination=buf)
+            raw_text = buf.getvalue().decode("utf-8-sig", errors="replace")
+        except Exception as e:
+            logger.exception("Failed to download JSON document: %s", e)
+            await message.answer("❌ تعذر قراءة الملف. تأكد أنه ملف نصي/JSON صالح.")
+            return
+        await _process_quiz_json_payload(message, state, raw_text)
+        return
+
+    if not message.text:
+        await message.answer("❌ أرسل ملف `.json` أو نص JSON مباشرة.")
+        return
+
+    # If no active split buffer and this single message is already valid JSON, process immediately
+    if uid not in _JSON_BUFFERS:
+        _, _, quick_err = parse_quiz_json(message.text)
+        if quick_err is None:
+            await _process_quiz_json_payload(message, state, message.text)
+            return
+
+    # Otherwise buffer chunks (Telegram splits pastes > 4096 chars into multiple messages)
+    entry = _JSON_BUFFERS.get(uid)
+    if entry is None:
+        entry = {"chunks": [], "task": None, "last_msg": message, "state": state}
+        _JSON_BUFFERS[uid] = entry
+
+    entry["chunks"].append(message.text)
+    entry["last_msg"] = message
+    entry["state"] = state
+
+    if entry["task"] and not entry["task"].done():
+        entry["task"].cancel()
+
+    # Check if combined chunks already form valid JSON — if so, process immediately!
+    combined_now = "".join(entry["chunks"])
+    _, _, comb_err = parse_quiz_json(combined_now)
+    if comb_err is None:
+        _JSON_BUFFERS.pop(uid, None)
+        await _process_quiz_json_payload(message, state, combined_now)
+        return
+
+    # Wait briefly for any remaining split chunks from Telegram
+    async def _flush_buffer() -> None:
+        try:
+            await asyncio.sleep(1.5)
+            cur = _JSON_BUFFERS.pop(uid, None)
+            if not cur:
+                return
+            combined = "".join(cur["chunks"])
+            await _process_quiz_json_payload(cur["last_msg"], cur["state"], combined)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Quiz JSON buffer flush error: %s", exc)
+
+    entry["task"] = asyncio.create_task(_flush_buffer())
 
 
 @router.callback_query(F.data.startswith("quiz_save:"))
