@@ -143,6 +143,7 @@ class QuizSettingsState(StatesGroup):
 class QuizAdminState(StatesGroup):
     browsing = State()
     add_folder = State()
+    waiting_title = State()
     waiting_json = State()
     deleting = State()
     rename_folder = State()
@@ -604,10 +605,43 @@ async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
     if not fid:
         await message.answer("ادخل مجلداً أولاً (أو أنشئ مجلداً للمادة) ثم أضف الكويز داخله.")
         return
+    await state.update_data(custom_quiz_title=None)
+    await state.set_state(QuizAdminState.waiting_title)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="تخطي")], [KeyboardButton(text="رجوع")]],
+        resize_keyboard=True,
+    )
+    await message.answer(
+        "أرسل عنوان الكويز الجديد، أو اضغط <b>تخطي</b> لاستخدام العنوان (title) الموجود داخل ملف الـ JSON:",
+        reply_markup=kb,
+    )
+
+
+@router.message(QuizAdminState.waiting_title, AdminFilter(), F.text.in_(_BACK_TEXTS))
+async def quiz_admin_title_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.waiting_title, AdminFilter())
+async def quiz_admin_title_receive(message: Message, state: FSMContext) -> None:
+    txt = (message.text or "").strip()
+    if not txt:
+        await message.answer("أرسل عنواناً صالحاً أو اضغط تخطي.")
+        return
+    custom_title = None if txt == "تخطي" else txt
+    await state.update_data(custom_quiz_title=custom_title)
     await state.set_state(QuizAdminState.waiting_json)
     prompt_text = get_ready_prompt()
+    title_note = (
+        f"العنوان المختار: <b>{html_mod.escape(custom_title)}</b>\n\n"
+        if custom_title
+        else "سيتم استخدام العنوان (title) الموجود داخل ملف الـ JSON.\n\n"
+    )
     await message.answer(
         "<b>إضافة كويز عبر JSON</b>\n\n"
+        f"{title_note}"
         "<b>طريقة الاستخدام:</b>\n"
         "1. انسخ البرومبت الموجود بالأسفل.\n"
         "2. أعطه لأي نموذج AI خارجي (مثل ChatGPT أو Gemini أو Claude) مع ملف الشيت أو المحاضرة.\n"
@@ -639,6 +673,15 @@ async def _process_quiz_json_payload(message: Message, state: FSMContext, raw_te
             "أصلح الخطأ وأرسله مجدداً (أو أرسله كملف <code>.json</code>، أو اضغط رجوع)."
         )
         return
+
+    data = await state.get_data()
+    custom_title = data.get("custom_quiz_title")
+    if custom_title:
+        if len(parsed_quizzes) == 1:
+            parsed_quizzes[0]["title"] = custom_title
+        else:
+            for idx, qz in enumerate(parsed_quizzes, 1):
+                qz["title"] = f"{custom_title} ({idx})"
 
     total_qs = sum(len(qz["questions"]) for qz in parsed_quizzes)
     await state.update_data(pending_quizzes=parsed_quizzes)
