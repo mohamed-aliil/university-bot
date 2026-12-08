@@ -1012,7 +1012,7 @@ async def ai_user_disagree(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(AIState.waiting_for_question, F.text == "رجوع")
 async def ai_user_back(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
+    await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard(message.from_user.id))
 
 
 @router.message(AIState.waiting_for_question)

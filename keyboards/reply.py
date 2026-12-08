@@ -6,8 +6,9 @@ from pathlib import Path
 AI_BUTTON_HIDDEN_FILE = Path(__file__).parent.parent / "data" / ".ai_hidden"
 
 
-def main_keyboard() -> ReplyKeyboardMarkup:
+def main_keyboard(user_id: int | None = None) -> ReplyKeyboardMarkup:
     from database.quiz_crud import is_quiz_hidden
+    from filters.admin import is_in_user_mode
     kb = [
         [KeyboardButton(text="نَافِذَة التَّوَاصُل")],
         [KeyboardButton(text="نَافِذَةُ المَوَادَ")],
@@ -16,6 +17,8 @@ def main_keyboard() -> ReplyKeyboardMarkup:
         kb.append([KeyboardButton(text="نَافِذَةُ الكُوِيزَات")])
     if not AI_BUTTON_HIDDEN_FILE.exists():
         kb.append([KeyboardButton(text="نَافِذَة الـ AI")])
+    if user_id and is_in_user_mode(user_id):
+        kb.append([KeyboardButton(text="مشرف")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
@@ -25,7 +28,7 @@ def moderator_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
         keyboard=[
             [KeyboardButton(text=msgs_btn)],
             [KeyboardButton(text="التواصل")],
-            [KeyboardButton(text="تحديث")],
+            [KeyboardButton(text="تحديث"), KeyboardButton(text="مستخدم")],
         ],
         resize_keyboard=True,
     )
@@ -40,6 +43,7 @@ def admin_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
             [KeyboardButton(text=msgs_btn)],
             [KeyboardButton(text="التواصل")],
             [KeyboardButton(text="نَافِذَة الـ AI"), KeyboardButton(text="تحديث")],
+            [KeyboardButton(text="مستخدم")],
         ],
         resize_keyboard=True,
     )
@@ -48,7 +52,7 @@ def admin_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
 def admin_kb(user_id: int, unread_count: int = 0) -> ReplyKeyboardMarkup:
     if user_id in settings.admin_ids:
         return super_admin_keyboard(unread_count=unread_count)
-    return main_keyboard()
+    return main_keyboard(user_id)
 
 
 def super_admin_keyboard(unread_count: int = 0, show_admins: bool = True) -> ReplyKeyboardMarkup:
@@ -59,6 +63,7 @@ def super_admin_keyboard(unread_count: int = 0, show_admins: bool = True) -> Rep
         [KeyboardButton(text=msgs_btn), KeyboardButton(text="الإدارة")],
         [KeyboardButton(text="التواصل"), KeyboardButton(text="الإعدادات")],
         [KeyboardButton(text="نَافِذَة الـ AI"), KeyboardButton(text="تحديث")],
+        [KeyboardButton(text="مستخدم")],
     ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 

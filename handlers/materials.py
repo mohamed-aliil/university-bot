@@ -16,6 +16,7 @@ from database.crud import (
     update_folder_reply,
 )
 from filters import AdminFilter
+from filters.admin import is_in_user_mode
 from config import settings
 from keyboards.reply import main_keyboard, communication_keyboard
 
@@ -1030,20 +1031,20 @@ async def student_back(message: Message, state: FSMContext) -> None:
             return
         await state.clear()
         user_obj = message.from_user
-        if user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id):
+        if not is_in_user_mode(user_obj.id) and (user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id)):
             from handlers.admin import admin_main_keyboard
             await message.answer("🔝 القائمة الرئيسية", reply_markup=await admin_main_keyboard(user_obj.id))
         else:
-            await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
+            await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard(user_obj.id))
     except Exception as e:
         logger.exception("student_back error: %s", e)
         await state.clear()
         user_obj = message.from_user
-        if user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id):
+        if not is_in_user_mode(user_obj.id) and (user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id)):
             from handlers.admin import admin_main_keyboard
             await message.answer("🔝 القائمة الرئيسية", reply_markup=await admin_main_keyboard(user_obj.id))
         else:
-            await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
+            await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard(user_obj.id))
 
 
 @router.message(SState.browsing)
@@ -1100,7 +1101,7 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
         _spawn(_forward_with_log(message, item_match[0].id, text))
     else:
         user_obj = message.from_user
-        if user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id):
+        if not is_in_user_mode(user_obj.id) and (user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id)):
             await state.clear()
             from handlers.admin import admin_main_keyboard
             await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(user_obj.id))

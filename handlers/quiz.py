@@ -62,6 +62,7 @@ from database.quiz_crud import (
     toggle_quiz_branding,
 )
 from filters import AdminFilter
+from filters.admin import is_in_user_mode
 from keyboards.reply import main_keyboard, settings_keyboard
 from services.quiz_service import (
     format_code_block_html,
@@ -281,11 +282,11 @@ def _quiz_student_kb(folders: list, quizzes: list) -> ReplyKeyboardMarkup:
 async def _return_main_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     uid = message.from_user.id
-    if uid in settings.admin_ids or await is_admin_user(uid):
+    if not is_in_user_mode(uid) and (uid in settings.admin_ids or await is_admin_user(uid)):
         from handlers.admin import admin_main_keyboard
         await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(uid))
     else:
-        await message.answer("القائمة الرئيسية", reply_markup=main_keyboard())
+        await message.answer("القائمة الرئيسية", reply_markup=main_keyboard(uid))
 
 
 async def _render_admin_folder(message: Message, folder_id: int | None) -> None:
@@ -1306,7 +1307,7 @@ async def quiz_student_stop_btn(message: Message, state: FSMContext) -> None:
 
     data = await state.get_data()
     fid = data.get("folder_id")
-    if user_id in settings.admin_ids or await is_admin_user(user_id):
+    if not is_in_user_mode(user_id) and (user_id in settings.admin_ids or await is_admin_user(user_id)):
         await state.set_state(QuizAdminState.browsing)
         await _render_admin_folder(message, fid)
     else:
@@ -1557,7 +1558,7 @@ async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
     folder_id = sess.get("folder_id")
     folders = await get_quiz_folders(folder_id)
     quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
-    is_adm = user_id in settings.admin_ids or await is_admin_user(user_id)
+    is_adm = not is_in_user_mode(user_id) and (user_id in settings.admin_ids or await is_admin_user(user_id))
     back_kb = _quiz_admin_kb(folders, quizzes) if is_adm else _quiz_student_kb(folders, quizzes)
     await bot.send_message(chat_id, "يمكنك اختيار كويز آخر أو الضغط على رجوع:", reply_markup=back_kb)
 

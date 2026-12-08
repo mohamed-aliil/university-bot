@@ -7,6 +7,7 @@ from aiogram.fsm.state import State, StatesGroup
 from config import settings
 from database.crud import get_or_create_user, save_message, save_attachment, is_banned, is_admin_user, get_all_autoreplies, get_all_admins
 from filters import AdminFilter
+from filters.admin import is_in_user_mode
 from keyboards.reply import main_keyboard, admin_reply_keyboard, cancel_keyboard, confirm_send_keyboard
 from services.spam import contains_spam
 
@@ -189,7 +190,7 @@ def extract_message_content(message: Message) -> dict:
 @router.message(F.text == "نَافِذَة التَّوَاصُل")
 async def contact_prompt(message: Message, state: FSMContext) -> None:
     user = message.from_user
-    if user.id in settings.admin_ids or await is_admin_user(user.id):
+    if not is_in_user_mode(user.id) and (user.id in settings.admin_ids or await is_admin_user(user.id)):
         await state.clear()
         from handlers.admin import admin_main_keyboard
         await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(user.id))
