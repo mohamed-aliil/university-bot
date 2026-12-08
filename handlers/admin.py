@@ -732,29 +732,37 @@ async def toggle_permission(callback: CallbackQuery) -> None:
 
 @router.message(AdminFilter(), F.text == "/admins")
 async def list_admins(message: Message) -> None:
+    all_admins = await get_all_admins()
+    admins_by_id = {a.user_id: a for a in all_admins}
+
     text = "👑 المشرفون الأساسيون:\n"
+    missing_ids = [aid for aid in settings.admin_ids if aid not in admins_by_id]
+    if missing_ids:
+        fetched = await asyncio.gather(*(get_user(aid) for aid in missing_ids))
+        for aid, u in zip(missing_ids, fetched):
+            if u:
+                admins_by_id[aid] = u
+
     for aid in settings.admin_ids:
-        user = await get_user(aid)
+        user = admins_by_id.get(aid)
         name = user.full_name if user else str(aid)
         text += f"• {name} ({aid})\n"
+
     text += "\n➕ المشرفون المضافون:\n"
-    db_admins = await get_all_admins()
-    db_admins = [a for a in db_admins if a.user_id not in settings.admin_ids]
+    db_admins = [a for a in all_admins if a.user_id not in settings.admin_ids]
     if db_admins:
         rank_names = {"super_admin": "🚀 سوبر", "admin": "👑 مشرف", "moderator": "🔰 مراقب"}
         for a in db_admins:
-            perms = await get_admin_permissions(a.user_id)
             rank_str = rank_names.get(a.rank or "moderator", a.rank or "مراقب")
             p = []
-            if perms:
-                if perms["can_reply"]: p.append("💬 رد")
-                if perms["can_ban"]: p.append("🚫 حظر")
-                if perms["can_manage"]: p.append("⚙️ إدارة")
+            if getattr(a, "can_reply", False): p.append("💬 رد")
+            if getattr(a, "can_ban", False): p.append("🚫 حظر")
+            if getattr(a, "can_manage", False): p.append("⚙️ إدارة")
             perm_str = " | ".join(p) if p else "❌ بدون صلاحيات"
             text += f"• {a.full_name} - {a.user_id} ({rank_str})\n  {perm_str}\n"
     else:
         text += "• لا يوجد\n"
-    await message.answer(text)
+    await message.answer(text, parse_mode=None)
 
 
 @router.message(AdminFilter(), F.text == "/users")
@@ -963,12 +971,10 @@ async def admins_button(message: Message) -> None:
 @router.message(SuperAdminFilter(), F.text == "المستخدمين")
 async def users_button(message: Message) -> None:
     try:
-        from database.crud import get_all_users
-        users = await get_all_users()
         await show_users_list(message)
     except Exception as e:
         logger.exception("users_button error")
-        await message.answer(f"❌ حدث خطأ: {e}")
+        await message.answer(f"❌ حدث خطأ: {e}", parse_mode=None)
     await message.answer("📋 إدارة المستخدمين:", reply_markup=users_management_keyboard())
 
 
