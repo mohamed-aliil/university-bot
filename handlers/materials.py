@@ -540,6 +540,8 @@ async def confirm_delete_item_cb(callback: CallbackQuery, state: FSMContext) -> 
 
 
 async def _forward_with_log(message: Message, item_id: int, text: str) -> None:
+    # Send sheets FIRST for instant delivery, then log activity in the background
+    await forward_item(message.from_user.id, item_id, message.bot)
     try:
         from database.crud import save_or_replace_user_message
         u = message.from_user
@@ -551,7 +553,6 @@ async def _forward_with_log(message: Message, item_id: int, text: str) -> None:
         )
     except Exception as exc:
         logger.warning("Failed to log user materials action: %s", exc)
-    await forward_item(message.from_user.id, item_id, message.bot)
 
 
 def _resolve_chat_id(ch: str) -> int | str:
@@ -589,21 +590,30 @@ async def _copy_or_forward(bot, user_id: int, fid: int | str, mid: int) -> tuple
             return False, is_deleted
 
 
+def _extract_link_target(link) -> tuple[int | str | None, int | None]:
+    if link.channel_username and link.channel_message_id:
+        return _resolve_chat_id(link.channel_username), int(link.channel_message_id)
+    m = LINK_REGEX.search(link.link or "")
+    if m:
+        return _resolve_chat_id(m.group(1)), int(m.group(2))
+    return None, None
+
+
 async def forward_item(user_id: int, item_id: int, bot) -> None:
-    from database.crud import get_content_links
-    from database.database import async_session
-    from database.models import ContentItem
-    from sqlalchemy import select
-    async with async_session() as s:
-        r = await s.execute(select(ContentItem).where(ContentItem.id == item_id))
-        item = r.scalar_one_or_none()
+    # Read directly from the in-memory cached materials tree (0 DB round-trips!)
+    mats = await get_all_materials()
+    item = next((x for x in mats["items"] if x.id == item_id), None)
     if not item:
         await bot.send_message(chat_id=user_id, text="❌ المحتوى غير موجود.")
         return
-    links = await get_content_links(item_id)
+    links = sorted(
+        (lnk for lnk in mats["links"] if lnk.content_item_id == item_id),
+        key=lambda l: l.id,
+    )
     if not links:
         await bot.send_message(chat_id=user_id, text="❌ لا توجد روابط لهذا المحتوى.")
         return
+
     deleted_links_count = 0
     sent_count = 0
 
@@ -641,12 +651,39 @@ async def forward_item(user_id: int, item_id: int, bot) -> None:
                 pass
             return
         if link.link and link.link.startswith("http"):
-            await bot.send_message(chat_id=user_id, text=f"🔗 {link.link}", disable_web_page_preview=False)
+            await bot.send_message(chat_id=user_id, text=f"🔗 {link.link}", disable_web_page_preview=False, parse_mode=None)
             sent_count += 1
 
-    await bot.send_chat_action(chat_id=user_id, action="typing")
-    for link in links:
-        await forward_one(link)
+    # Fast batching: group consecutive strictly-ascending message IDs from the same channel
+    # into a single Telegram copy_messages API call (up to 100 files in ~200ms!)
+    i = 0
+    n = len(links)
+    while i < n:
+        fid0, mid0 = _extract_link_target(links[i])
+        if fid0 is not None and mid0 is not None:
+            batch_links = [links[i]]
+            batch_mids = [mid0]
+            j = i + 1
+            while j < n and len(batch_mids) < 100:
+                fid_j, mid_j = _extract_link_target(links[j])
+                if fid_j == fid0 and mid_j is not None and mid_j > batch_mids[-1]:
+                    batch_links.append(links[j])
+                    batch_mids.append(mid_j)
+                    j += 1
+                else:
+                    break
+            if len(batch_mids) >= 2:
+                try:
+                    await bot.copy_messages(chat_id=user_id, from_chat_id=fid0, message_ids=batch_mids)
+                    sent_count += len(batch_mids)
+                    i = j
+                    continue
+                except Exception:
+                    # Fallback to per-item copy/forward so individual deleted links are cleaned up
+                    pass
+        await forward_one(links[i])
+        i += 1
+
     if deleted_links_count > 0 and sent_count == 0:
         try:
             await remove_content_item(item_id)
@@ -1094,10 +1131,6 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
             pass
         await message.answer(display, reply_markup=student_kb(subs, content))
     elif item_match:
-        try:
-            await message.bot.send_chat_action(message.chat.id, "typing")
-        except Exception:
-            pass
         _spawn(_forward_with_log(message, item_match[0].id, text))
     else:
         user_obj = message.from_user
