@@ -36,7 +36,7 @@ def admin_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📚 نَافِذَةُ المَوَادَ")],
-            [KeyboardButton(text="📝 نَافِذَةُ الكُوِيزَات")],
+            [KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
             [KeyboardButton(text=msgs_btn)],
             [KeyboardButton(text="💬 التواصل")],
             [KeyboardButton(text="🤖 نَافِذَة الـ AI"), KeyboardButton(text="🔄 تحديث")],
@@ -55,7 +55,7 @@ def super_admin_keyboard(unread_count: int = 0, show_admins: bool = True) -> Rep
     msgs_btn = f"📩 الطلبات المرسلة ({unread_count})"
     kb = [
         [KeyboardButton(text="📚 نَافِذَةُ المَوَادَ")],
-        [KeyboardButton(text="📝 نَافِذَةُ الكُوِيزَات")],
+        [KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
         [KeyboardButton(text=msgs_btn), KeyboardButton(text="👥 الإدارة")],
         [KeyboardButton(text="💬 التواصل"), KeyboardButton(text="⚙️ الإعدادات")],
         [KeyboardButton(text="🤖 نَافِذَة الـ AI"), KeyboardButton(text="🔄 تحديث")],
@@ -129,7 +129,7 @@ def news_channel_keyboard() -> ReplyKeyboardMarkup:
 def settings_keyboard(bot_active: bool = True) -> ReplyKeyboardMarkup:
     kb = [
         [KeyboardButton(text="🤖 إعدادات AI")],
-        [KeyboardButton(text="📚 إعدادات المواد"), KeyboardButton(text="📝 إعدادات الكويزات")],
+        [KeyboardButton(text="📚 إعدادات المواد"), KeyboardButton(text="إعدادات الكويزات")],
         [KeyboardButton(text="📋 السجلات")],
         [KeyboardButton(text="📡 القنوات والأخبار")],
         [KeyboardButton(text="⚙️ إعدادات البوت")],
