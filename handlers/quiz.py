@@ -135,6 +135,7 @@ class QuizSettingsState(StatesGroup):
     protection_menu = State()
     exam_menu = State()
     editing_branding = State()
+    editing_max_q = State()
 
 
 class QuizAdminState(StatesGroup):
@@ -482,12 +483,43 @@ async def quiz_settings_toggle_default_shuffle(message: Message) -> None:
 
 
 @router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("حد الأسئلة:"))
-async def quiz_settings_cycle_max_q(message: Message) -> None:
+async def quiz_settings_edit_max_q_prompt(message: Message, state: FSMContext) -> None:
     cur = await get_quiz_max_questions()
-    idx = _MAX_Q_CYCLE.index(cur) if cur in _MAX_Q_CYCLE else 0
-    await set_quiz_max_questions(_MAX_Q_CYCLE[(idx + 1) % len(_MAX_Q_CYCLE)])
+    await state.set_state(QuizSettingsState.editing_max_q)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="الكل")], [KeyboardButton(text="رجوع")]],
+        resize_keyboard=True,
+    )
+    await message.answer(
+        f"أرسل الحد الأقصى لعدد الأسئلة في كل محاولة (أي رقم مثل 10 أو 25)، أو اضغط <b>الكل</b> لعرض جميع الأسئلة.\n\n"
+        f"الحالي: <b>{_fmt_max_q(cur)}</b>",
+        reply_markup=kb,
+    )
+
+
+@router.message(QuizSettingsState.editing_max_q, AdminFilter(), F.text.in_(_BACK_TEXTS))
+async def quiz_settings_edit_max_q_cancel(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.exam_menu)
     await message.answer(
         await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_exam_kb(),
+    )
+
+
+@router.message(QuizSettingsState.editing_max_q, AdminFilter())
+async def quiz_settings_edit_max_q_save(message: Message, state: FSMContext) -> None:
+    txt = (message.text or "").strip()
+    if txt == "الكل" or txt == "0":
+        val = 0
+    elif txt.isdigit() and int(txt) > 0:
+        val = int(txt)
+    else:
+        await message.answer("أرسل رقماً صحيحاً (مثل 10 أو 25)، أو اضغط «الكل»، أو «رجوع».")
+        return
+    await set_quiz_max_questions(val)
+    await state.set_state(QuizSettingsState.exam_menu)
+    await message.answer(
+        f"تم ضبط حد الأسئلة على: <b>{_fmt_max_q(val)}</b>\n\n" + await _settings_status_text(message.bot),
         reply_markup=await build_quiz_exam_kb(),
     )
 
