@@ -39,7 +39,12 @@ class SubscriptionMiddleware(BaseMiddleware):
         if not isinstance(event, Message):
             return await handler(event, data)
 
+        if event.chat.type != "private" or getattr(event.chat, "is_direct_messages", False):
+            return
+
         user = event.from_user
+        if user is None or user.is_bot or user.id in (777000, 1087968824, 136817688):
+            return
 
         # Skip super admins
         if user.id in settings.admin_ids:

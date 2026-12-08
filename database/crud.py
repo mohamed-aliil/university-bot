@@ -364,7 +364,7 @@ async def is_channel_verified(user_id: int) -> bool:
     return await _is_channel_verified_cached(user_id)
 
 
-@ttl_cache("is_channel_verified", ttl=30.0)
+@ttl_cache("is_channel_verified", ttl=300.0)
 async def _is_channel_verified_cached(user_id: int) -> bool:
     try:
         async with async_session() as session:

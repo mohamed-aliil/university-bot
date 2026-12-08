@@ -926,8 +926,12 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
             return
         from keyboards.reply import main_keyboard
         from handlers.messages import ContactState
-        if text in ("نَافِذَة التَّوَاصُل", "نَافِذَةُ المَوَادَ", "💬 التواصل", "⚙️ الإعدادات", "📩 الطلبات المرسلة", "نَافِذَة الـ AI"):
+        if text in ("نَافِذَة التَّوَاصُل", "نَافِذَةُ المَوَادَ", "نَافِذَةُ الكُوِيزَات", "💬 التواصل", "⚙️ الإعدادات", "📩 الطلبات المرسلة", "نَافِذَة الـ AI"):
             await state.clear()
+            if text == "نَافِذَةُ الكُوِيزَات":
+                from handlers.quiz import quiz_student_entry
+                await quiz_student_entry(message, state)
+                return
             if text == "نَافِذَة التَّوَاصُل":
                 await state.set_state(ContactState.waiting_for_message)
                 await message.answer(

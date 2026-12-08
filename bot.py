@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html as html_mod
 import json
 import logging
 import os
@@ -19,7 +20,8 @@ from aiohttp import web
 from config import settings
 from database.database import init_db
 from database.crud import set_admin, set_permission, get_user, set_bot_active, set_materials_active, is_admin_user, get_all_required_channels, set_channel_verified, save_error_db
-from handlers import start, messages, admin, materials, channels, ai
+from database.quiz_crud import sync_quiz_settings_from_db
+from handlers import start, messages, admin, materials, channels, ai, quiz
 from middlewares import ThrottlingMiddleware, SubscriptionMiddleware, BotActiveMiddleware
 from utils.logger import setup_logger
 from keyboards.reply import main_keyboard
@@ -35,6 +37,7 @@ async def on_startup(app: web.Application) -> None:
     await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=_WEBHOOK_SECRET, drop_pending_updates=True)
     set_bot_active(True)
     set_materials_active(True)
+    await sync_quiz_settings_from_db()
     for aid in settings.admin_ids:
         user = await get_user(aid)
         if user:
@@ -235,6 +238,7 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.include_router(start.router)
+    dp.include_router(quiz.router)
     dp.include_router(channels.router)
     dp.include_router(materials.router)
     dp.include_router(admin.router)
@@ -308,7 +312,7 @@ async def main() -> None:
             elif event.update and event.update.callback_query:
                 user_id = event.update.callback_query.from_user.id
             if user_id and (user_id in settings.admin_ids or await is_admin_user(user_id)):
-                msg = f"⚠️ خطأ:\n\n<code>{tb_str[:2000]}</code>"
+                msg = f"⚠️ خطأ:\n\n<code>{html_mod.escape(tb_str[:2000])}</code>"
             else:
                 msg = "⚠️ عذراً، حدث خطأ داخلي. يرجى المحاولة لاحقاً."
             if event.update and event.update.message:

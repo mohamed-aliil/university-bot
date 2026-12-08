@@ -975,70 +975,38 @@ async def ai_user_start(message: Message, state: FSMContext) -> None:
             return
         await message.answer("🛑 نَافِذَة الـ AI متوقفة حالياً. حاول لاحقاً.", reply_markup=main_keyboard())
         return
-    if await has_agreed_ai(message.from_user.id):
-        await state.set_state(AIState.waiting_for_question)
-        prev_hist = _USER_CHAT_HISTORY.get(message.from_user.id, [])
-        await state.update_data(history=prev_hist)
-        await message.answer(
-            "مرحباً بك في نَافِذَة الـ AI!\n"
-            "أنا نموذج ذكاء اصطناعي مُطوّر لبوت نَافِذَة، أعمل على معالجة أسئلتك ومساعدتك في كافة استفساراتك الجامعية خطوة بخطوة (وأتذكر سياق محادثتك الجارية).\n"
-            "تفضل بكتابة سؤالك وسأجيبك فوراً!\n\n"
-            "💡 للبدء في موضوع جديد تماماً أرسل: محادثة جديدة\n"
-            "أو استخدم 🔙 رجوع للعودة.",
-            reply_markup=ai_user_keyboard(),
-        )
-        return
-    await state.set_state(AIState.waiting_agreement)
-    name = message.from_user.full_name or message.from_user.username or str(message.from_user.id)
-    await log_ai_action(message.from_user.id, name, "📋 عرض اتفاقية AI")
-    terms = (
-        "اتفاقية استخدام نَافِذَة الـ AI\n\n"
-        "قبل البدء، الرجاء الاطلاع على الشروط التالية:\n\n"
-        "1. طبيعة الخدمة: هذا البوت يعمل بالذكاء الاصطناعي وهو قيد التجربة، "
-        "وقد تظهر به بعض الأخطاء أو معلومات غير دقيقة من وقت لآخر.\n\n"
-        "2. المسؤولية: يُعد البوت أداة استرشادية مساعدة، واستخدامه يتم تحت "
-        "مسؤوليتك الخاصة. نرجو دائماً مراجعة المحتوى والتأكد من صحة المعلومات "
-        "من المصادر الرسمية.\n\n"
-        "3. البيانات: قد يتم استخدام بعض المحادثات بشكل مجهول بهدف تحسين "
-        "الخدمة وتطويرها.\n\n"
-        "4. الاستخدام المقبول: يُمنع استخدام البوت لإرسال محتوى مسيء أو "
-        "مخالف للأنظمة. يحق للإدارة إيقاف الوصول عن أي مستخدم يخالف ذلك.\n\n"
-        "5. التعديلات: يحق لإدارة البوت تعديل هذه الشروط أو إيقاف الخدمة "
-        "في أي وقت دون إشعار مسبق.\n\n"
-        "6. التواصل: عند وجود أي استفسار، يُرجى التواصل عبر زر "
-        "\"نَافِذَة التَّوَاصُل\" في القائمة الرئيسية.\n\n"
-        "بالضغط على \"✅ موافقة\"، فإنك توافق على جميع ما ورد أعلاه."
+    await state.set_state(AIState.waiting_for_question)
+    prev_hist = _USER_CHAT_HISTORY.get(message.from_user.id, [])
+    await state.update_data(history=prev_hist)
+    await message.answer(
+        "مرحباً بك في نَافِذَة الـ AI!\n"
+        "أنا نموذج ذكاء اصطناعي مُطوّر لبوت نَافِذَة، أعمل على معالجة أسئلتك ومساعدتك في كافة استفساراتك الجامعية خطوة بخطوة (وأتذكر سياق محادثتك الجارية).\n"
+        "تفضل بكتابة سؤالك وسأجيبك فوراً!\n\n"
+        "💡 للبدء في موضوع جديد تماماً أرسل: محادثة جديدة\n"
+        "أو استخدم 🔙 رجوع للعودة.",
+        reply_markup=ai_user_keyboard(),
     )
-    await message.answer(terms, reply_markup=agreement_keyboard())
 
 
-@router.callback_query(AIState.waiting_agreement, F.data == "agree_ai")
+@router.callback_query(F.data == "agree_ai")
 async def ai_user_agree(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
-    await set_agreed_ai(callback.from_user.id)
-    name = callback.from_user.full_name or callback.from_user.username or str(callback.from_user.id)
-    await log_ai_action(callback.from_user.id, name, "✅ موافقة على اتفاقية AI")
     await state.set_state(AIState.waiting_for_question)
-    await state.update_data(history=[])
+    prev_hist = _USER_CHAT_HISTORY.get(callback.from_user.id, [])
+    await state.update_data(history=prev_hist)
     await callback.message.answer(
         "مرحباً بك في نَافِذَة الـ AI!\n"
-        "أنا نموذج ذكاء اصطناعي مُطوّر لبوت نَافِذَة، أعمل على معالجة أسئلتك ومساعدتك في كافة استفساراتك الجامعية خطوة بخطوة.\n"
         "تفضل بكتابة سؤالك وسأجيبك فوراً!\n\n"
         "أو استخدم 🔙 رجوع للعودة.",
         reply_markup=ai_user_keyboard(),
     )
 
 
-@router.callback_query(AIState.waiting_agreement, F.data == "disagree_ai")
+@router.callback_query(F.data == "disagree_ai")
 async def ai_user_disagree(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     await state.clear()
     await callback.message.answer("تم العودة إلى القائمة الرئيسية.", reply_markup=main_keyboard())
-
-
-@router.message(AIState.waiting_agreement)
-async def ai_user_agreement_fallback(message: Message, state: FSMContext) -> None:
-    await message.answer("الرجاء استخدام الأزرار أعلاه للموافقة أو الرفض.", reply_markup=agreement_keyboard())
 
 
 @router.message(AIState.waiting_for_question, F.text == "🔙 رجوع")
@@ -1092,6 +1060,7 @@ async def _ai_bg_question(message: Message, state: FSMContext) -> None:
             await message.answer(
                 f"⚠️ حدث خطأ: {err_msg}\n\nحاول مرة أخرى أو استخدم 🔙 رجوع.",
                 reply_markup=ai_user_keyboard(),
+                parse_mode=None,
             )
         except Exception:
             pass  # ignore if even the error message fails
@@ -1247,6 +1216,25 @@ def _strip_cot(answer: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]{2,}", " ", text)).strip()
 
 
+async def _lazy_index_sheet_bg(bot, fid_c, mid_c: int, fp_chk: str, it_title_chk: str) -> None:
+    """Index a single matching channel sheet in the background without blocking the user's AI reply."""
+    if not settings.admin_ids:
+        return
+    try:
+        fwd_c = await bot.forward_message(
+            chat_id=settings.admin_ids[0],
+            from_chat_id=fid_c,
+            message_id=mid_c,
+        )
+        await index_single_sheet_message(bot, fwd_c, fp_chk, it_title_chk)
+        try:
+            await fwd_c.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.debug("Background sheet indexing skipped: %s", e)
+
+
 async def _ai_user_question(message: Message, state: FSMContext) -> None:
     q = (message.text or message.caption or "").strip()
     if not q:
@@ -1268,7 +1256,7 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
 
     try:
         uname = message.from_user.full_name or message.from_user.username or str(message.from_user.id)
-        await log_ai_action(message.from_user.id, uname, f"❓ سؤال: {q[:80]}")
+        asyncio.create_task(log_ai_action(message.from_user.id, uname, f"❓ سؤال: {q[:80]}"))
     except Exception:
         pass
 
@@ -1334,16 +1322,9 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
                                     mid_c = int(m_c.group(3))
                             if fid_c and mid_c:
                                 try:
-                                    fwd_c = await message.bot.forward_message(
-                                        chat_id=settings.admin_ids[0],
-                                        from_chat_id=fid_c,
-                                        message_id=mid_c,
+                                    asyncio.create_task(
+                                        _lazy_index_sheet_bg(message.bot, fid_c, mid_c, fp_chk, it_title_chk)
                                     )
-                                    await index_single_sheet_message(message.bot, fwd_c, fp_chk, it_title_chk)
-                                    try:
-                                        await fwd_c.delete()
-                                    except Exception:
-                                        pass
                                     lazy_indexed += 1
                                 except Exception:
                                     pass
@@ -2563,7 +2544,7 @@ async def ai_admin_view_articles(message: Message, state: FSMContext) -> None:
         lines.append(f"🔹 {a.id}: {a.title}\n   📝 {c}…")
     for i in range(0, len(lines), 5):
         chunk = "\n\n".join(lines[i:i+5])
-        await message.answer(f"📋 المقالات:\n\n{chunk}")
+        await message.answer(f"📋 المقالات:\n\n{chunk}", parse_mode=None)
     await message.answer(
         "لحذف مقال أرسل: حذف [الرقم]\n"
         "لعرض مقال كامل أرسل: عرض [الرقم]\n"
@@ -2614,9 +2595,9 @@ async def ai_admin_view_article_full(message: Message, state: FSMContext) -> Non
     from aiogram.enums import ParseMode
     if len(text) > 4000:
         for i in range(0, len(text), 4000):
-            await message.answer(text[i:i+4000], reply_markup=ai_admin_keyboard() if i == 0 else None)
+            await message.answer(text[i:i+4000], reply_markup=ai_admin_keyboard() if i == 0 else None, parse_mode=None)
     else:
-        await message.answer(text, reply_markup=ai_admin_keyboard())
+        await message.answer(text, reply_markup=ai_admin_keyboard(), parse_mode=None)
 
 
 # ─── المتطلبات الدراسية (تُستخرج تلقائياً من تحليل ذكي) ───

@@ -256,3 +256,52 @@ class ErrorLog(Base):
     error_text = Column(Text, nullable=True)
     traceback = Column(Text, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
+
+
+class QuizFolder(Base):
+    __tablename__ = "quiz_folders"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    parent_id = Column(Integer, ForeignKey("quiz_folders.id", ondelete="CASCADE"), nullable=True)
+    name = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+
+
+class Quiz(Base):
+    __tablename__ = "quizzes"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    folder_id = Column(Integer, ForeignKey("quiz_folders.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(255), nullable=False)
+    use_branding = Column(Boolean, default=True)
+    created_by = Column(BigInteger, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+    questions = relationship(
+        "QuizQuestion",
+        back_populates="quiz",
+        cascade="all, delete-orphan",
+        order_by="QuizQuestion.order_index",
+    )
+
+
+class QuizQuestion(Base):
+    __tablename__ = "quiz_questions"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_index = Column(Integer, default=0)
+    question_text = Column(Text, nullable=False)
+    options_json = Column(Text, nullable=False)
+    correct_option_id = Column(Integer, nullable=False)
+    explanation = Column(Text, nullable=True)
+
+    quiz = relationship("Quiz", back_populates="questions")
+
+
+class QuizAttempt(Base):
+    __tablename__ = "quiz_attempts"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    quiz_id = Column(Integer, ForeignKey("quizzes.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(BigInteger, nullable=False, index=True)
+    score = Column(Integer, default=0)
+    total = Column(Integer, default=0)
+    duration_sec = Column(Integer, default=0)
+    created_at = Column(DateTime, default=_utcnow)

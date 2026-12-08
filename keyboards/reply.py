@@ -7,10 +7,13 @@ AI_BUTTON_HIDDEN_FILE = Path(__file__).parent.parent / "data" / ".ai_hidden"
 
 
 def main_keyboard() -> ReplyKeyboardMarkup:
+    from database.quiz_crud import is_quiz_hidden
     kb = [
         [KeyboardButton(text="نَافِذَة التَّوَاصُل")],
         [KeyboardButton(text="نَافِذَةُ المَوَادَ")],
     ]
+    if not is_quiz_hidden():
+        kb.append([KeyboardButton(text="نَافِذَةُ الكُوِيزَات")])
     if not AI_BUTTON_HIDDEN_FILE.exists():
         kb.append([KeyboardButton(text="نَافِذَة الـ AI")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
@@ -33,6 +36,7 @@ def admin_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📚 نَافِذَةُ المَوَادَ")],
+            [KeyboardButton(text="📝 نَافِذَةُ الكُوِيزَات")],
             [KeyboardButton(text=msgs_btn)],
             [KeyboardButton(text="💬 التواصل")],
             [KeyboardButton(text="🤖 نَافِذَة الـ AI"), KeyboardButton(text="🔄 تحديث")],
@@ -51,6 +55,7 @@ def super_admin_keyboard(unread_count: int = 0, show_admins: bool = True) -> Rep
     msgs_btn = f"📩 الطلبات المرسلة ({unread_count})"
     kb = [
         [KeyboardButton(text="📚 نَافِذَةُ المَوَادَ")],
+        [KeyboardButton(text="📝 نَافِذَةُ الكُوِيزَات")],
         [KeyboardButton(text=msgs_btn), KeyboardButton(text="👥 الإدارة")],
         [KeyboardButton(text="💬 التواصل"), KeyboardButton(text="⚙️ الإعدادات")],
         [KeyboardButton(text="🤖 نَافِذَة الـ AI"), KeyboardButton(text="🔄 تحديث")],
@@ -124,7 +129,7 @@ def news_channel_keyboard() -> ReplyKeyboardMarkup:
 def settings_keyboard(bot_active: bool = True) -> ReplyKeyboardMarkup:
     kb = [
         [KeyboardButton(text="🤖 إعدادات AI")],
-        [KeyboardButton(text="📚 إعدادات المواد")],
+        [KeyboardButton(text="📚 إعدادات المواد"), KeyboardButton(text="📝 إعدادات الكويزات")],
         [KeyboardButton(text="📋 السجلات")],
         [KeyboardButton(text="📡 القنوات والأخبار")],
         [KeyboardButton(text="⚙️ إعدادات البوت")],

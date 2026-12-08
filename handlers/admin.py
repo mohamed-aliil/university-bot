@@ -614,7 +614,7 @@ async def add_admin_confirm(message: Message, state: FSMContext) -> None:
     await state.update_data(target_id=target_id, target_name=user.full_name)
     await state.set_state(AddAdminRank.waiting_for_rank)
     await message.answer(
-        f"اختر رتبة المشرف لـ {user.full_name}:",
+        f"اختر رتبة المشرف لـ {html_mod.escape(user.full_name or str(target_id))}:",
         reply_markup=rank_keyboard(),
     )
 
@@ -647,7 +647,8 @@ async def select_rank(callback: CallbackQuery, state: FSMContext) -> None:
         target_name=target_name,
     )
 
-    msg = f"✅ تم تحديث صلاحيات {target_name} إلى {rank_names.get(rank, rank)}!" if is_edit else f"✅ تمت إضافة {target_name} كـ {rank_names.get(rank, rank)} بنجاح!"
+    safe_tname = html_mod.escape(str(target_name))
+    msg = f"✅ تم تحديث صلاحيات {safe_tname} إلى {rank_names.get(rank, rank)}!" if is_edit else f"✅ تمت إضافة {safe_tname} كـ {rank_names.get(rank, rank)} بنجاح!"
     await callback.message.answer(msg, reply_markup=await admin_main_keyboard(callback.from_user.id))
     await state.clear()
     await callback.answer()
@@ -1128,7 +1129,7 @@ async def news_content_sent(message: Message, state: FSMContext) -> None:
         return
     content = message.text or message.caption or ""
 
-    full_text = f"<b>{template}</b>\n\n{content}"
+    full_text = f"<b>{html_mod.escape(template)}</b>\n\n{html_mod.escape(content)}"
 
     try:
         channel_id = int(channel) if channel.lstrip("-").isdigit() else channel
@@ -1622,7 +1623,7 @@ async def edit_permissions_show(message: Message, state: FSMContext) -> None:
     await state.set_state(AddAdminRank.waiting_for_rank)
     await state.update_data(target_id=target_id, target_name=user.full_name)
     await message.answer(
-        f"🔑 اختر الرتبة الجديدة لـ {user.full_name}:",
+        f"🔑 اختر الرتبة الجديدة لـ {html_mod.escape(user.full_name or str(target_id))}:",
         reply_markup=rank_keyboard(),
     )
 
@@ -1896,7 +1897,7 @@ async def sendmsg_get_id(message: Message, state: FSMContext) -> None:
     await state.update_data(target_id=target_id, target_name=target_name or str(target_id))
     await state.set_state(SendMsgState.waiting_for_msg)
     await message.answer(
-        f"✏️ أرسل الرسالة التي تريد إرسالها إلى {target_name}:\n"
+        f"✏️ أرسل الرسالة التي تريد إرسالها إلى {html_mod.escape(str(target_name or target_id))}:\n"
         "(نص، صورة، فيديو، ملف...)",
         reply_markup=cancel_keyboard(),
     )
@@ -1910,10 +1911,10 @@ async def sendmsg_send(message: Message, state: FSMContext) -> None:
 
     try:
         await message.copy_to(chat_id=target_id)
-        await message.answer(f"✅ تم إرسال الرسالة إلى {target_name} بنجاح.", reply_markup=await admin_main_keyboard(message.from_user.id))
+        await message.answer(f"✅ تم إرسال الرسالة إلى {html_mod.escape(str(target_name))} بنجاح.", reply_markup=await admin_main_keyboard(message.from_user.id))
     except Exception as e:
         logger.error(f"Failed to send message to {target_id}: {e}")
-        await message.answer(f"❌ فشل الإرسال: {e}", reply_markup=await admin_main_keyboard(message.from_user.id))
+        await message.answer(f"❌ فشل الإرسال: {html_mod.escape(str(e))}", reply_markup=await admin_main_keyboard(message.from_user.id))
 
     await state.clear()
 

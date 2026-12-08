@@ -1,0 +1,1312 @@
+import asyncio
+import html as html_mod
+import io
+import logging
+import time
+from typing import Any
+
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    PollAnswer,
+    ReplyKeyboardMarkup,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+from config import settings
+from database.crud import (
+    get_all_publish_channels,
+    get_news_channel_id,
+    is_admin_user,
+    save_admin_action,
+)
+from database.quiz_crud import (
+    add_quiz_folder,
+    create_quiz_with_questions,
+    get_quiz_branding_enabled,
+    get_quiz_branding_text,
+    get_quiz_default_timer,
+    get_quiz_folder,
+    get_quiz_folders,
+    get_quiz_protect_content,
+    get_quiz_stats,
+    get_quiz_with_questions,
+    get_quizzes_in_folder,
+    get_user_best_attempt,
+    is_quiz_active,
+    is_quiz_hidden,
+    remove_quiz,
+    remove_quiz_folder,
+    rename_quiz,
+    rename_quiz_folder,
+    save_quiz_attempt,
+    set_quiz_active,
+    set_quiz_branding_enabled,
+    set_quiz_branding_text,
+    set_quiz_default_timer,
+    set_quiz_hidden,
+    set_quiz_protect_content,
+    toggle_quiz_branding,
+)
+from filters import AdminFilter
+from keyboards.reply import main_keyboard, settings_keyboard
+from services.quiz_service import (
+    format_poll_question,
+    get_ready_prompt,
+    parse_quiz_json,
+    prepare_quiz_questions,
+)
+
+logger = logging.getLogger(__name__)
+router = Router()
+
+# ─── Runtime state for active sequential quiz sessions ───
+_ACTIVE_SESSIONS: dict[int, dict[str, Any]] = {}
+_POLL_TO_USER: dict[str, int] = {}
+_USER_PREFS: dict[int, dict[str, Any]] = {}  # {user_id: {"shuffle": bool, "timer": int}}
+_BOT_USERNAME_CACHE: str | None = None
+
+_TIMER_CYCLE = [0, 30, 45, 60, 90]
+
+
+async def _get_bot_username(bot: Bot) -> str:
+    global _BOT_USERNAME_CACHE
+    if _BOT_USERNAME_CACHE is None:
+        try:
+            me = await bot.get_me()
+            _BOT_USERNAME_CACHE = me.username or ""
+        except Exception:
+            _BOT_USERNAME_CACHE = ""
+    return _BOT_USERNAME_CACHE
+
+
+def _fmt_timer(sec: int) -> str:
+    return "بدون وقت" if not sec else f"{sec} ثانية"
+
+
+def _cleanup_session(user_id: int) -> None:
+    sess = _ACTIVE_SESSIONS.pop(user_id, None)
+    if not sess:
+        return
+    task = sess.get("timeout_task")
+    if task and not task.done():
+        task.cancel()
+    pid = sess.get("current_poll_id")
+    if pid:
+        _POLL_TO_USER.pop(pid, None)
+
+
+# ─── FSM States ───
+
+class QuizSettingsState(StatesGroup):
+    menu = State()
+    editing_branding = State()
+
+
+class QuizAdminState(StatesGroup):
+    browsing = State()
+    add_folder = State()
+    waiting_json = State()
+    deleting = State()
+    rename_folder = State()
+    rename_quiz = State()
+    publish_custom_channel = State()
+
+
+class QuizStudentState(StatesGroup):
+    browsing = State()
+
+
+# ─── Keyboards ───
+
+async def build_quiz_settings_kb() -> ReplyKeyboardMarkup:
+    active = is_quiz_active()
+    hidden = is_quiz_hidden()
+    protect = await get_quiz_protect_content()
+    branding = await get_quiz_branding_enabled()
+    timer = await get_quiz_default_timer()
+
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="⏹ إيقاف الكويزات" if active else "▶️ تشغيل الكويزات"),
+                KeyboardButton(text="👁 إظهار زر الكويزات" if hidden else "🙈 إخفاء زر الكويزات"),
+            ],
+            [
+                KeyboardButton(text="🔒 منع التوجيه: مفعل" if protect else "🔓 منع التوجيه: معطل"),
+                KeyboardButton(text="🏷 توقيع البوت: مفعل" if branding else "🏷 توقيع البوت: معطل"),
+            ],
+            [
+                KeyboardButton(text="✏️ تعديل نص التوقيع"),
+                KeyboardButton(text=f"⏱ المؤقت الافتراضي: {_fmt_timer(timer)}"),
+            ],
+            [KeyboardButton(text="🔙 رجوع")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def _quiz_admin_kb(folders: list, quizzes: list) -> ReplyKeyboardMarkup:
+    kb: list[list[KeyboardButton]] = []
+    row: list[KeyboardButton] = []
+    for f in folders:
+        row.append(KeyboardButton(text=f.name))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+
+    row = []
+    for q in quizzes:
+        row.append(KeyboardButton(text=f"📝 {q.title}"))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+
+    kb.append([KeyboardButton(text="➕ إضافة مجلد"), KeyboardButton(text="📥 إضافة كويز (JSON)")])
+    kb.append([KeyboardButton(text="📋 البرومبت الجاهز"), KeyboardButton(text="➖ حذف")])
+    kb.append([KeyboardButton(text="🔙 رجوع")])
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+
+def _quiz_student_kb(folders: list, quizzes: list) -> ReplyKeyboardMarkup:
+    kb: list[list[KeyboardButton]] = []
+    row: list[KeyboardButton] = []
+    for f in folders:
+        row.append(KeyboardButton(text=f.name))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+
+    row = []
+    for q in quizzes:
+        row.append(KeyboardButton(text=f"📝 {q.title}"))
+        if len(row) == 2:
+            kb.append(row)
+            row = []
+    if row:
+        kb.append(row)
+
+    kb.append([KeyboardButton(text="🔙 رجوع")])
+    return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+
+
+async def _return_main_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    uid = message.from_user.id
+    if uid in settings.admin_ids or await is_admin_user(uid):
+        from handlers.admin import admin_main_keyboard
+        await message.answer("🔝 القائمة الرئيسية", reply_markup=await admin_main_keyboard(uid))
+    else:
+        await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
+
+
+async def _render_admin_folder(message: Message, folder_id: int | None) -> None:
+    folders = await get_quiz_folders(folder_id)
+    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    if folder_id:
+        f = await get_quiz_folder(folder_id)
+        name = f.name if f else "?"
+        lines = [f"📂 {name}"]
+        if quizzes:
+            lines.append("\n📝 الكويزات:")
+            for q in quizzes:
+                tag = "🏷" if q.use_branding else "📄"
+                lines.append(f"  • {tag} {q.title} ({len(q.questions)} سؤال)")
+        rename_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ تعديل اسم المجلد", callback_data=f"qfolder_ren:{folder_id}")]
+        ])
+        await message.answer("\n".join(lines), reply_markup=rename_kb, parse_mode=None)
+        await message.answer("─" * 5, reply_markup=_quiz_admin_kb(folders, quizzes), parse_mode=None)
+    else:
+        await message.answer("📝 نافذة الكويزات (إدارة):", reply_markup=_quiz_admin_kb(folders, []))
+
+
+async def _render_student_folder(message: Message, folder_id: int | None) -> None:
+    folders = await get_quiz_folders(folder_id)
+    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    if folder_id:
+        f = await get_quiz_folder(folder_id)
+        title = f"📂 {f.name}" if f else "📝 الكويزات"
+        if not folders and not quizzes:
+            title += "\n\nلا توجد كويزات في هذا المجلد حالياً."
+        await message.answer(title, reply_markup=_quiz_student_kb(folders, quizzes), parse_mode=None)
+    else:
+        msg = "📝 نَافِذَةُ الكُوِيزَات:\nاختر المجلد أو المادة:"
+        if not folders:
+            msg = "📝 نَافِذَةُ الكُوِيزَات:\nلا توجد كويزات مضافة حالياً."
+        await message.answer(msg, reply_markup=_quiz_student_kb(folders, []), parse_mode=None)
+
+
+# ═══════════════════════════════════════════════════════════════
+# 1. QUIZ SETTINGS (إعدادات الكويزات)
+# ═══════════════════════════════════════════════════════════════
+
+async def _settings_status_text(bot: Bot) -> str:
+    uname = await _get_bot_username(bot)
+    active = "✅ يعمل" if is_quiz_active() else "⏹ متوقف"
+    hidden = "🙈 مخفي عن الطلبة" if is_quiz_hidden() else "👁 ظاهر للطلبة"
+    protect = "🔒 مفعل (لا يمكن إعادة التوجيه)" if await get_quiz_protect_content() else "🔓 معطل"
+    branding_on = "✅ مفعل" if await get_quiz_branding_enabled() else "❌ معطل"
+    branding_txt = await get_quiz_branding_text(uname)
+    timer = _fmt_timer(await get_quiz_default_timer())
+    return (
+        "📝 <b>إعدادات الكويزات:</b>\n\n"
+        f"• الحالة: {active}\n"
+        f"• زر القائمة: {hidden}\n"
+        f"• منع إعادة التوجيه: {protect}\n"
+        f"• توقيع/هاشتاق البوت: {branding_on}\n"
+        f"• نص التوقيع: <code>{html_mod.escape(branding_txt)}</code>\n"
+        f"• المؤقت الافتراضي: {timer}"
+    )
+
+
+@router.message(AdminFilter(), F.text == "📝 إعدادات الكويزات")
+async def quiz_settings_entry(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.menu)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_settings_back(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer("⚙️ الإعدادات:", reply_markup=settings_keyboard())
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.in_(["▶️ تشغيل الكويزات", "⏹ إيقاف الكويزات"]))
+async def quiz_settings_toggle_active(message: Message) -> None:
+    new_val = "▶️" in message.text
+    await set_quiz_active(new_val)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.in_(["👁 إظهار زر الكويزات", "🙈 إخفاء زر الكويزات"]))
+async def quiz_settings_toggle_hidden(message: Message) -> None:
+    hide = "🙈" in message.text
+    await set_quiz_hidden(hide)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith(("🔒 منع التوجيه:", "🔓 منع التوجيه:")))
+async def quiz_settings_toggle_protect(message: Message) -> None:
+    cur = await get_quiz_protect_content()
+    await set_quiz_protect_content(not cur)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("🏷 توقيع البوت:"))
+async def quiz_settings_toggle_branding(message: Message) -> None:
+    cur = await get_quiz_branding_enabled()
+    await set_quiz_branding_enabled(not cur)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("⏱ المؤقت الافتراضي:"))
+async def quiz_settings_cycle_timer(message: Message) -> None:
+    cur = await get_quiz_default_timer()
+    idx = _TIMER_CYCLE.index(cur) if cur in _TIMER_CYCLE else 0
+    nxt = _TIMER_CYCLE[(idx + 1) % len(_TIMER_CYCLE)]
+    await set_quiz_default_timer(nxt)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "✏️ تعديل نص التوقيع")
+async def quiz_settings_edit_branding_prompt(message: Message, state: FSMContext) -> None:
+    uname = await _get_bot_username(message.bot)
+    cur = await get_quiz_branding_text(uname)
+    await state.set_state(QuizSettingsState.editing_branding)
+    await message.answer(
+        f"✏️ أرسل نص التوقيع/الهاشتاق الجديد الذي سيُضاف داخل الأسئلة:\n\n"
+        f"الحالي: <code>{html_mod.escape(cur)}</code>\n"
+        f"مثال: <code>#نافذة | @{uname or 'YourBot'}</code>\n\n"
+        f"(أو اضغط 🔙 رجوع للإلغاء)",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(QuizSettingsState.editing_branding, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_settings_edit_branding_cancel(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.menu)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.editing_branding, AdminFilter())
+async def quiz_settings_edit_branding_save(message: Message, state: FSMContext) -> None:
+    txt = (message.text or "").strip()
+    if not txt or len(txt) > 80:
+        await message.answer("❌ النص يجب أن يكون بين 1 و 80 حرفاً.")
+        return
+    await set_quiz_branding_text(txt)
+    await state.set_state(QuizSettingsState.menu)
+    await message.answer(
+        "✅ تم تحديث نص التوقيع!\n\n" + await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+# 2. ADMIN QUIZ TREE & JSON IMPORT
+# ═══════════════════════════════════════════════════════════════
+
+@router.message(AdminFilter(), F.text == "📝 نَافِذَةُ الكُوِيزَات")
+async def quiz_admin_entry(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizAdminState.browsing)
+    await state.update_data(folder_id=None)
+    await _render_admin_folder(message, None)
+
+
+@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "📋 البرومبت الجاهز")
+async def quiz_admin_ready_prompt(message: Message) -> None:
+    prompt_text = get_ready_prompt()
+    await message.answer(
+        "📋 <b>انسخ البرومبت التالي وأعطه لأي نموذج AI (مثل ChatGPT / Gemini / Claude) مع ملف الشيت:</b>",
+    )
+    await message.answer(f"<code>{html_mod.escape(prompt_text)}</code>")
+
+
+@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "➕ إضافة مجلد")
+async def quiz_admin_add_folder_prompt(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    await state.update_data(parent_id=data.get("folder_id"))
+    await state.set_state(QuizAdminState.add_folder)
+    await message.answer(
+        "✏️ أرسل اسم مجلد الكويزات الجديد:",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(QuizAdminState.add_folder, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_admin_add_folder_cancel(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    pid = data.get("parent_id")
+    await state.set_state(QuizAdminState.browsing)
+    await state.update_data(folder_id=pid)
+    await _render_admin_folder(message, pid)
+
+
+@router.message(QuizAdminState.add_folder, AdminFilter())
+async def quiz_admin_add_folder_save(message: Message, state: FSMContext) -> None:
+    name = (message.text or "").strip()
+    if not name or name.startswith("📝 "):
+        await message.answer("❌ أرسل اسماً صالحاً للمجلد.")
+        return
+    data = await state.get_data()
+    pid = data.get("parent_id")
+    await add_quiz_folder(name=name, parent_id=pid)
+    await save_admin_action(message.from_user.id, message.from_user.full_name or "", "add_quiz_folder", f"📂 {name}")
+    await message.answer(f"✅ تم إضافة المجلد: {name}", parse_mode=None)
+    await state.set_state(QuizAdminState.browsing)
+    await state.update_data(folder_id=pid)
+    await _render_admin_folder(message, pid)
+
+
+@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "📥 إضافة كويز (JSON)")
+async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    if not fid:
+        await message.answer("❌ ادخل مجلد أولاً (أو أنشئ مجلداً للمادة) ثم أضف الكويز داخله.")
+        return
+    await state.set_state(QuizAdminState.waiting_json)
+    await message.answer(
+        "📥 <b>إضافة كويز عبر JSON</b>\n\n"
+        "أرسل لي الآن:\n"
+        "• ملف <code>.json</code> جاهز، أو\n"
+        "• الصق كود الـ JSON مباشرة في رسالة.\n\n"
+        "سيتم فحص الأسئلة وعرض <b>معاينة قبل الحفظ</b> مع اختيار إضافة توقيع البوت أو بدون.",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(QuizAdminState.waiting_json, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_admin_import_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.waiting_json, AdminFilter())
+async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None:
+    raw_text = ""
+    if message.document:
+        doc = message.document
+        if doc.file_size and doc.file_size > 2 * 1024 * 1024:
+            await message.answer("❌ حجم الملف كبير جداً (الحد الأقصى 2MB).")
+            return
+        buf = io.BytesIO()
+        try:
+            await message.bot.download(doc, destination=buf)
+            raw_text = buf.getvalue().decode("utf-8-sig", errors="replace")
+        except Exception as e:
+            logger.exception("Failed to download JSON document: %s", e)
+            await message.answer("❌ تعذر قراءة الملف. تأكد أنه ملف نصي/JSON صالح.")
+            return
+    elif message.text:
+        raw_text = message.text
+    else:
+        await message.answer("❌ أرسل ملف `.json` أو نص JSON مباشرة.")
+        return
+
+    parsed_quizzes, warnings, err = parse_quiz_json(raw_text)
+    if err:
+        await message.answer(f"❌ <b>خطأ في ملف JSON:</b>\n{html_mod.escape(err)}\n\nأصلح الخطأ وأرسله مجدداً (أو اضغط 🔙 رجوع).")
+        return
+
+    total_qs = sum(len(qz["questions"]) for qz in parsed_quizzes)
+    await state.update_data(pending_quizzes=parsed_quizzes)
+
+    # Build preview card
+    uname = await _get_bot_username(message.bot)
+    branding_txt = await get_quiz_branding_text(uname)
+
+    preview_lines = [
+        "🧪 <b>معاينة قبل الحفظ:</b>\n",
+        f"• عدد الكويزات: <b>{len(parsed_quizzes)}</b>",
+        f"• إجمالي الأسئلة: <b>{total_qs}</b>",
+    ]
+    for i, qz in enumerate(parsed_quizzes[:5], 1):
+        preview_lines.append(f"  {i}. {html_mod.escape(qz['title'])} ({len(qz['questions'])} سؤال)")
+    if len(parsed_quizzes) > 5:
+        preview_lines.append(f"  … و {len(parsed_quizzes) - 5} كويزات أخرى.")
+
+    # Sample first question
+    first_q = parsed_quizzes[0]["questions"][0]
+    preview_lines.append("\n📌 <b>عينة (السؤال الأول):</b>")
+    preview_lines.append(f"❓ {html_mod.escape(first_q['q'])}")
+    for idx, opt in enumerate(first_q["options"]):
+        mark = "✅" if idx == first_q["answer"] else "▫️"
+        preview_lines.append(f"  {mark} {html_mod.escape(opt)}")
+    if first_q.get("explanation"):
+        preview_lines.append(f"💡 الشرح: {html_mod.escape(first_q['explanation'])}")
+
+    preview_lines.append(f"\n🏷 نص التوقيع عند التفعيل: <code>{html_mod.escape(branding_txt)}</code>")
+
+    if warnings:
+        preview_lines.append(f"\n⚠️ <b>تنبيهات ({len(warnings)}):</b>")
+        for w in warnings[:4]:
+            preview_lines.append(f"  • {html_mod.escape(w)}")
+        if len(warnings) > 4:
+            preview_lines.append(f"  • … و {len(warnings) - 4} تنبيهات أخرى.")
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✅ حفظ مع توقيع/هاشتاق البوت", callback_data="quiz_save:brand")
+    builder.button(text="✅ حفظ بدون توقيع", callback_data="quiz_save:plain")
+    builder.button(text="❌ إلغاء", callback_data="quiz_save:cancel")
+    builder.adjust(1)
+
+    await message.answer("\n".join(preview_lines), reply_markup=builder.as_markup())
+
+
+@router.callback_query(F.data.startswith("quiz_save:"))
+async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+
+    action = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    fid = data.get("folder_id")
+    pending = data.get("pending_quizzes")
+
+    if action == "cancel":
+        await state.update_data(pending_quizzes=None)
+        await state.set_state(QuizAdminState.browsing)
+        await callback.message.edit_text("❌ تم إلغاء الاستيراد.")
+        await _render_admin_folder(callback.message, fid)
+        await callback.answer()
+        return
+
+    if not pending or not fid:
+        await callback.answer("انتهت جلسة المعاينة، أرسل الملف مجدداً.", show_alert=True)
+        return
+
+    use_branding = (action == "brand")
+    saved_names = []
+    total_qs = 0
+    for qz in pending:
+        await create_quiz_with_questions(
+            folder_id=fid,
+            title=qz["title"],
+            questions=qz["questions"],
+            use_branding=use_branding,
+            created_by=callback.from_user.id,
+        )
+        saved_names.append(qz["title"])
+        total_qs += len(qz["questions"])
+
+    await save_admin_action(
+        callback.from_user.id,
+        callback.from_user.full_name or "",
+        "add_quiz",
+        f"📝 {', '.join(saved_names)} ({total_qs} سؤال)",
+    )
+    await state.update_data(pending_quizzes=None)
+    await state.set_state(QuizAdminState.browsing)
+
+    brand_label = "مع توقيع/هاشتاق البوت 🏷" if use_branding else "بدون توقيع 📄"
+    await callback.message.edit_text(
+        f"✅ <b>تم حفظ {len(saved_names)} كويز ({total_qs} سؤال) بنجاح!</b>\n"
+        f"التوقيع: {brand_label}",
+    )
+    await _render_admin_folder(callback.message, fid)
+    await callback.answer("تم الحفظ ✅")
+
+
+# ─── Delete folder or quiz ───
+
+@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "➖ حذف")
+async def quiz_admin_delete_prompt(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    folders = await get_quiz_folders(fid)
+    quizzes = await get_quizzes_in_folder(fid) if fid else []
+    if not folders and not quizzes:
+        await message.answer("❌ لا يوجد شيء لحذفه هنا.")
+        return
+
+    kb = []
+    for f in folders:
+        kb.append([KeyboardButton(text=f"🗑 مجلد: {f.name}")])
+    for q in quizzes:
+        kb.append([KeyboardButton(text=f"🗑 كويز: {q.title}")])
+    kb.append([KeyboardButton(text="🔙 رجوع")])
+
+    await state.set_state(QuizAdminState.deleting)
+    await message.answer(
+        "🗑 اختر المجلد أو الكويز الذي تريد حذفه:",
+        reply_markup=ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True),
+    )
+
+
+@router.message(QuizAdminState.deleting, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_admin_delete_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.deleting, AdminFilter())
+async def quiz_admin_delete_execute(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    fid = (await state.get_data()).get("folder_id")
+    if text.startswith("🗑 مجلد: "):
+        target = text[len("🗑 مجلد: "):].strip()
+        folders = await get_quiz_folders(fid)
+        match = next((f for f in folders if f.name == target), None)
+        if match:
+            await remove_quiz_folder(match.id)
+            await save_admin_action(message.from_user.id, message.from_user.full_name or "", "del_quiz_folder", f"🗑 {target}")
+            await message.answer(f"✅ تم حذف المجلد: {target}", parse_mode=None)
+        else:
+            await message.answer("❌ المجلد غير موجود.")
+    elif text.startswith("🗑 كويز: "):
+        target = text[len("🗑 كويز: "):].strip()
+        quizzes = await get_quizzes_in_folder(fid) if fid else []
+        match = next((q for q in quizzes if q.title == target), None)
+        if match:
+            await remove_quiz(match.id)
+            await save_admin_action(message.from_user.id, message.from_user.full_name or "", "del_quiz", f"🗑 {target}")
+            await message.answer(f"✅ تم حذف الكويز: {target}", parse_mode=None)
+        else:
+            await message.answer("❌ الكويز غير موجود.")
+    else:
+        await message.answer("❌ اختر من الأزرار أو اضغط 🔙 رجوع.")
+        return
+
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+# ─── Rename folder / quiz ───
+
+@router.callback_query(F.data.startswith("qfolder_ren:"))
+async def quiz_folder_rename_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+    fid = int(callback.data.split(":", 1)[1])
+    await state.update_data(renaming_folder_id=fid)
+    await state.set_state(QuizAdminState.rename_folder)
+    await callback.message.answer(
+        "✏️ أرسل الاسم الجديد للمجلد:",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+    )
+    await callback.answer()
+
+
+@router.message(QuizAdminState.rename_folder, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_folder_rename_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.rename_folder, AdminFilter())
+async def quiz_folder_rename_save(message: Message, state: FSMContext) -> None:
+    new_name = (message.text or "").strip()
+    data = await state.get_data()
+    rfid = data.get("renaming_folder_id")
+    if new_name and rfid:
+        await rename_quiz_folder(rfid, new_name)
+        await message.answer(f"✅ تم تغيير اسم المجلد إلى: {new_name}", parse_mode=None)
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, data.get("folder_id"))
+
+
+# ─── Admin browsing & back ───
+
+@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_admin_back(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    if fid:
+        f = await get_quiz_folder(fid)
+        pid = f.parent_id if f else None
+        await state.update_data(folder_id=pid)
+        await _render_admin_folder(message, pid)
+        return
+    await _return_main_menu(message, state)
+
+
+async def _send_admin_quiz_card(target_msg: Message, quiz_id: int, edit: bool = False) -> None:
+    quiz = await get_quiz_with_questions(quiz_id)
+    if not quiz:
+        if edit:
+            await target_msg.edit_text("❌ الكويز غير موجود.")
+        else:
+            await target_msg.answer("❌ الكويز غير موجود.")
+        return
+
+    stats = await get_quiz_stats(quiz_id)
+    brand_txt = "🏷 مع توقيع/هاشتاق البوت" if quiz.use_branding else "📄 بدون توقيع"
+    avg_line = f"{stats['avg_score']} / {len(quiz.questions)}" if stats["avg_score"] is not None else "—"
+
+    text = (
+        f"📝 <b>{html_mod.escape(quiz.title)}</b>\n"
+        f"{'─' * 16}\n"
+        f"• عدد الأسئلة: <b>{len(quiz.questions)}</b>\n"
+        f"• التوقيع داخل السؤال: {brand_txt}\n"
+        f"• عدد المحاولات: <b>{stats['attempts']}</b>\n"
+        f"• متوسط الدرجات: <b>{avg_line}</b>"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🧪 تجربة الكويز", callback_data=f"qadm:try:{quiz.id}")
+    builder.button(text="📢 نشر في القناة", callback_data=f"qadm:pub:{quiz.id}")
+    builder.button(text="🏷 تبديل التوقيع (مع/بدون)", callback_data=f"qadm:brand:{quiz.id}")
+    builder.button(text="✏️ تغيير الاسم", callback_data=f"qadm:ren:{quiz.id}")
+    builder.button(text="🗑 حذف الكويز", callback_data=f"qadm:del:{quiz.id}")
+    builder.adjust(2, 1, 2)
+
+    if edit:
+        await target_msg.edit_text(text, reply_markup=builder.as_markup())
+    else:
+        await target_msg.answer(text, reply_markup=builder.as_markup())
+
+
+@router.message(QuizAdminState.browsing, AdminFilter())
+async def quiz_admin_navigate(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    fid = (await state.get_data()).get("folder_id")
+
+    if text == "/start":
+        await _return_main_menu(message, state)
+        return
+
+    folders = await get_quiz_folders(fid)
+    quizzes = await get_quizzes_in_folder(fid) if fid else []
+
+    f_match = next((f for f in folders if f.name == text), None)
+    if f_match:
+        await state.update_data(folder_id=f_match.id)
+        await _render_admin_folder(message, f_match.id)
+        return
+
+    if text.startswith("📝 "):
+        q_title = text[2:].strip()
+        q_match = next((q for q in quizzes if q.title == q_title), None)
+        if q_match:
+            await _send_admin_quiz_card(message, q_match.id)
+            return
+
+    await message.answer("⚠️ خيار غير معروف، اختر من الأزرار:", reply_markup=_quiz_admin_kb(folders, quizzes))
+
+
+# ─── Admin Quiz Card Callbacks ───
+
+@router.callback_query(F.data.startswith("qadm:"))
+async def quiz_admin_card_action(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    action = parts[1]
+    quiz_id = int(parts[2])
+
+    if action == "brand":
+        new_state = await toggle_quiz_branding(quiz_id)
+        await _send_admin_quiz_card(callback.message, quiz_id, edit=True)
+        await callback.answer("تم التبديل إلى: " + ("مع توقيع 🏷" if new_state else "بدون توقيع 📄"))
+        return
+
+    if action == "try":
+        await callback.answer()
+        await _show_student_quiz_card(callback.message, quiz_id, callback.from_user.id)
+        return
+
+    if action == "ren":
+        await state.update_data(renaming_quiz_id=quiz_id)
+        await state.set_state(QuizAdminState.rename_quiz)
+        await callback.message.answer(
+            "✏️ أرسل الاسم الجديد للكويز:",
+            reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+        )
+        await callback.answer()
+        return
+
+    if action == "del":
+        await remove_quiz(quiz_id)
+        await callback.message.edit_text("🗑 تم حذف الكويز بنجاح.")
+        fid = (await state.get_data()).get("folder_id")
+        if fid is not None:
+            await _render_admin_folder(callback.message, fid)
+        await callback.answer("تم الحذف")
+        return
+
+    if action == "pub":
+        channels = await get_all_publish_channels()
+        news_ch = await get_news_channel_id()
+        builder = InlineKeyboardBuilder()
+        seen = set()
+        if news_ch:
+            seen.add(str(news_ch))
+            builder.button(text=f"📰 قناة الأخبار ({news_ch})", callback_data=f"qpub:{quiz_id}:{news_ch}")
+        for ch in channels:
+            cid = str(ch.chat_id)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            label = ch.title or cid
+            builder.button(text=f"📢 {label}", callback_data=f"qpub:{quiz_id}:{cid}")
+        builder.button(text="✏️ إدخال معرف قناة يدوياً", callback_data=f"qpub_custom:{quiz_id}")
+        builder.button(text="❌ إلغاء", callback_data="qpub_cancel")
+        builder.adjust(1)
+        await callback.message.answer("📢 اختر القناة التي تريد نشر الكويز فيها:", reply_markup=builder.as_markup())
+        await callback.answer()
+        return
+
+
+@router.message(QuizAdminState.rename_quiz, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_rename_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.rename_quiz, AdminFilter())
+async def quiz_rename_save(message: Message, state: FSMContext) -> None:
+    new_title = (message.text or "").strip()
+    data = await state.get_data()
+    qid = data.get("renaming_quiz_id")
+    if new_title and qid:
+        await rename_quiz(qid, new_title)
+        await message.answer(f"✅ تم تغيير اسم الكويز إلى: {new_title}", parse_mode=None)
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, data.get("folder_id"))
+
+
+# ─── Publish Quiz to Channel ───
+
+async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | int) -> tuple[bool, str]:
+    quiz = await get_quiz_with_questions(quiz_id)
+    if not quiz or not quiz.questions:
+        return False, "الكويز غير موجود أو فارغ."
+
+    global_brand = await get_quiz_branding_enabled()
+    uname = await _get_bot_username(bot)
+    branding = await get_quiz_branding_text(uname) if (quiz.use_branding and global_brand) else None
+    protect = await get_quiz_protect_content()
+    questions = prepare_quiz_questions(quiz.questions, shuffle=False)
+
+    chat_target: int | str = target_chat
+    if isinstance(chat_target, str):
+        s = chat_target.strip()
+        if s.lstrip("-").isdigit():
+            chat_target = int(s)
+        elif not s.startswith("@"):
+            chat_target = f"@{s}"
+
+    try:
+        header = f"📝 <b>{html_mod.escape(quiz.title)}</b>\n📊 عدد الأسئلة: {len(questions)}"
+        if branding:
+            header += f"\n\n{html_mod.escape(branding)}"
+        await bot.send_message(chat_id=chat_target, text=header, protect_content=protect)
+
+        for idx, q in enumerate(questions):
+            await bot.send_poll(
+                chat_id=chat_target,
+                question=format_poll_question(q["q"], idx + 1, len(questions), branding),
+                options=q["options"],
+                type="quiz",
+                correct_option_id=q["answer"],
+                explanation=q["explanation"],
+                is_anonymous=True,  # Channels require anonymous polls
+                protect_content=protect,
+            )
+            await asyncio.sleep(0.6)
+        return True, f"تم نشر {len(questions)} سؤال في القناة بنجاح ✅"
+    except Exception as e:
+        logger.exception("Failed publishing quiz %s to %s: %s", quiz_id, target_chat, e)
+        return False, f"فشل النشر في القناة:\n{e}"
+
+
+@router.callback_query(F.data == "qpub_cancel")
+async def quiz_pub_cancel(callback: CallbackQuery) -> None:
+    await callback.message.edit_text("❌ تم إلغاء النشر.")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("qpub:"))
+async def quiz_pub_execute(callback: CallbackQuery) -> None:
+    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+    _, qid_str, channel_id = callback.data.split(":", 2)
+    await callback.message.edit_text("⏳ جاري نشر الكويز في القناة...")
+    await callback.answer()
+    ok, msg = await _publish_quiz_to_channel(callback.bot, int(qid_str), channel_id)
+    await callback.message.edit_text(f"{'✅' if ok else '❌'} {html_mod.escape(msg)}")
+
+
+@router.callback_query(F.data.startswith("qpub_custom:"))
+async def quiz_pub_custom_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+    qid = int(callback.data.split(":", 1)[1])
+    await state.update_data(pub_quiz_id=qid)
+    await state.set_state(QuizAdminState.publish_custom_channel)
+    await callback.message.answer(
+        "📢 أرسل معرف القناة (مثل <code>@channel_name</code> أو رقم الـ ID مثل <code>-100...</code>):\n"
+        "(تأكد أن البوت مشرف في القناة)",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="🔙 رجوع")]], resize_keyboard=True),
+    )
+    await callback.answer()
+
+
+@router.message(QuizAdminState.publish_custom_channel, AdminFilter(), F.text == "🔙 رجوع")
+async def quiz_pub_custom_cancel(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, fid)
+
+
+@router.message(QuizAdminState.publish_custom_channel, AdminFilter())
+async def quiz_pub_custom_send(message: Message, state: FSMContext) -> None:
+    target = (message.text or "").strip()
+    data = await state.get_data()
+    qid = data.get("pub_quiz_id")
+    if not target or not qid:
+        await message.answer("❌ أرسل معرف قناة صالح.")
+        return
+    status_msg = await message.answer("⏳ جاري نشر الكويز في القناة...")
+    ok, msg = await _publish_quiz_to_channel(message.bot, qid, target)
+    await status_msg.edit_text(f"{'✅' if ok else '❌'} {html_mod.escape(msg)}")
+    await state.set_state(QuizAdminState.browsing)
+    await _render_admin_folder(message, data.get("folder_id"))
+
+
+# ═══════════════════════════════════════════════════════════════
+# 3. STUDENT QUIZ BROWSING & SEQUENTIAL POLL RUNNER
+# ═══════════════════════════════════════════════════════════════
+
+@router.message(F.text == "نَافِذَةُ الكُوِيزَات")
+async def quiz_student_entry(message: Message, state: FSMContext) -> None:
+    if not is_quiz_active():
+        await message.answer("📝 نافذة الكويزات غير متاحة حالياً.", reply_markup=main_keyboard())
+        return
+    await state.set_state(QuizStudentState.browsing)
+    await state.update_data(folder_id=None)
+    await _render_student_folder(message, None)
+
+
+@router.message(QuizStudentState.browsing, F.text == "🔙 رجوع")
+async def quiz_student_back(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    if fid:
+        f = await get_quiz_folder(fid)
+        pid = f.parent_id if f else None
+        await state.update_data(folder_id=pid)
+        await _render_student_folder(message, pid)
+        return
+    await _return_main_menu(message, state)
+
+
+async def _get_user_run_prefs(user_id: int) -> dict[str, Any]:
+    if user_id not in _USER_PREFS:
+        default_t = await get_quiz_default_timer()
+        _USER_PREFS[user_id] = {"shuffle": False, "timer": default_t}
+    return _USER_PREFS[user_id]
+
+
+async def _show_student_quiz_card(target_msg: Message, quiz_id: int, user_id: int, edit: bool = False) -> None:
+    quiz = await get_quiz_with_questions(quiz_id)
+    if not quiz or not quiz.questions:
+        txt = "❌ هذا الكويز غير متاح حالياً."
+        if edit:
+            await target_msg.edit_text(txt)
+        else:
+            await target_msg.answer(txt)
+        return
+
+    prefs = await _get_user_run_prefs(user_id)
+    best = await get_user_best_attempt(quiz_id, user_id)
+    best_line = f"\n🏆 أفضل نتيجة لك: <b>{best.score} / {best.total}</b>" if best else ""
+
+    shuffle_label = "🔀 عشوائي (الأسئلة + الخيارات)" if prefs["shuffle"] else "🔢 بالترتيب"
+    timer_label = _fmt_timer(prefs["timer"])
+
+    text = (
+        f"📝 <b>{html_mod.escape(quiz.title)}</b>\n"
+        f"{'─' * 16}\n"
+        f"📊 عدد الأسئلة: <b>{len(quiz.questions)}</b>"
+        f"{best_line}\n\n"
+        f"• الترتيب: <b>{shuffle_label}</b>\n"
+        f"• المؤقت لكل سؤال: <b>{timer_label}</b>\n\n"
+        f"اضغط <b>ابدأ الكويز</b> وسينزل كل سؤال تلقائياً بعد إجابتك مع التصحيح والنتيجة النهائية!"
+    )
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔀 تبديل الترتيب", callback_data=f"qrun:shuf:{quiz_id}")
+    builder.button(text=f"⏱ المؤقت: {timer_label}", callback_data=f"qrun:timer:{quiz_id}")
+    builder.button(text="🚀 ابدأ الكويز الآن", callback_data=f"qrun:start:{quiz_id}")
+    builder.adjust(2, 1)
+
+    if edit:
+        await target_msg.edit_text(text, reply_markup=builder.as_markup())
+    else:
+        await target_msg.answer(text, reply_markup=builder.as_markup())
+
+
+@router.message(QuizStudentState.browsing)
+async def quiz_student_navigate(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if text == "/start":
+        await _return_main_menu(message, state)
+        return
+
+    # Allow switching directly to other main menu windows
+    if text in ("نَافِذَة التَّوَاصُل", "نَافِذَةُ المَوَادَ", "نَافِذَة الـ AI"):
+        await state.clear()
+        if text == "نَافِذَة الـ AI":
+            from handlers.ai import ai_user_start
+            await ai_user_start(message, state)
+            return
+        if text == "نَافِذَةُ المَوَادَ":
+            from handlers.materials import student_entry
+            await student_entry(message, state)
+            return
+        from handlers.messages import ContactState
+        from keyboards.reply import communication_keyboard
+        await state.set_state(ContactState.waiting_for_message)
+        await message.answer(
+            "📬 نَافِذَة التَّوَاصُل\nأرسل رسالتك الآن وسيتم الرد عليك في أقرب وقت.",
+            reply_markup=communication_keyboard(),
+        )
+        return
+
+    fid = (await state.get_data()).get("folder_id")
+    folders = await get_quiz_folders(fid)
+    quizzes = await get_quizzes_in_folder(fid) if fid else []
+
+    f_match = next((f for f in folders if f.name == text), None)
+    if f_match:
+        await state.update_data(folder_id=f_match.id)
+        await _render_student_folder(message, f_match.id)
+        return
+
+    if text.startswith("📝 "):
+        q_title = text[2:].strip()
+        q_match = next((q for q in quizzes if q.title == q_title), None)
+        if q_match:
+            await _show_student_quiz_card(message, q_match.id, message.from_user.id)
+            return
+
+    await message.answer("⚠️ اختر من الأزرار أدناه:", reply_markup=_quiz_student_kb(folders, quizzes))
+
+
+# ─── Sequential Poll Runner ───
+
+async def _send_next_poll(bot: Bot, user_id: int) -> None:
+    sess = _ACTIVE_SESSIONS.get(user_id)
+    if not sess:
+        return
+
+    idx = sess["index"]
+    questions = sess["questions"]
+    total = len(questions)
+
+    if idx >= total:
+        await _finish_quiz_session(bot, user_id)
+        return
+
+    q = questions[idx]
+    timer = sess["timer"]
+    branding = sess["branding"]
+    protect = sess["protect"]
+
+    try:
+        sent = await bot.send_poll(
+            chat_id=sess["chat_id"],
+            question=format_poll_question(q["q"], idx + 1, total, branding),
+            options=q["options"],
+            type="quiz",
+            correct_option_id=q["answer"],
+            explanation=q["explanation"],
+            is_anonymous=False,
+            open_period=timer if timer >= 5 else None,
+            protect_content=protect,
+        )
+    except Exception as e:
+        logger.exception("Error sending quiz poll for user %s: %s", user_id, e)
+        _cleanup_session(user_id)
+        try:
+            await bot.send_message(sess["chat_id"], "⚠️ حدث خطأ أثناء إرسال السؤال. يرجى إعادة المحاولة.")
+        except Exception:
+            pass
+        return
+
+    poll_id = sent.poll.id
+    sess["current_poll_id"] = poll_id
+    sess["expected_answer"] = q["answer"]
+    _POLL_TO_USER[poll_id] = user_id
+
+    if timer >= 5:
+        async def _on_timeout(expected_pid: str) -> None:
+            try:
+                await asyncio.sleep(timer + 1.5)
+                cur = _ACTIVE_SESSIONS.get(user_id)
+                if not cur or cur.get("current_poll_id") != expected_pid:
+                    return
+                _POLL_TO_USER.pop(expected_pid, None)
+                cur["current_poll_id"] = None
+                cur["skipped"] += 1
+                cur["index"] += 1
+                await bot.send_message(cur["chat_id"], "⏰ انتهى وقت السؤال! ننتقل للسؤال التالي...")
+                await asyncio.sleep(0.8)
+                await _send_next_poll(bot, user_id)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.exception("Quiz timeout handler error: %s", exc)
+
+        sess["timeout_task"] = asyncio.create_task(_on_timeout(poll_id))
+
+
+async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
+    sess = _ACTIVE_SESSIONS.get(user_id)
+    if not sess:
+        return
+
+    quiz_id = sess["quiz_id"]
+    title = sess["title"]
+    score = sess["score"]
+    total = len(sess["questions"])
+    skipped = sess["skipped"]
+    duration = max(1, int(time.monotonic() - sess["started_at"]))
+    chat_id = sess["chat_id"]
+
+    _cleanup_session(user_id)
+
+    try:
+        await save_quiz_attempt(quiz_id, user_id, score, total, duration)
+    except Exception as e:
+        logger.exception("Failed to save quiz attempt: %s", e)
+
+    pct = round((score / total) * 100) if total else 0
+    if pct >= 90:
+        badge = "🏆 ممتاز جداً!"
+    elif pct >= 75:
+        badge = "👏 جيد جداً!"
+    elif pct >= 50:
+        badge = "👍 جيد، واصل المراجعة!"
+    else:
+        badge = "💪 لا بأس، حاول مرة أخرى!"
+
+    mins, secs = divmod(duration, 60)
+    time_str = f"{mins}د {secs}ث" if mins else f"{secs} ثانية"
+    skipped_line = f"\n⏰ أسئلة انتهى وقتها: <b>{skipped}</b>" if skipped else ""
+
+    text = (
+        f"🎯 <b>انتهى الكويز!</b>\n"
+        f"📝 {html_mod.escape(title)}\n"
+        f"{'─' * 16}\n"
+        f"{badge}\n\n"
+        f"✅ النتيجة: <b>{score} / {total}</b> ({pct}%)\n"
+        f"⏱ المدة: <b>{time_str}</b>"
+        f"{skipped_line}"
+    )
+
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔄 إعادة الكويز", callback_data=f"qrun:start:{quiz_id}")
+    builder.button(text="🔀 إعادة عشوائي", callback_data=f"qrun:start_shuf:{quiz_id}")
+    builder.adjust(2)
+
+    await bot.send_message(chat_id, text, reply_markup=builder.as_markup())
+
+
+async def _start_quiz_session(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    quiz_id: int,
+    force_shuffle: bool | None = None,
+) -> None:
+    quiz = await get_quiz_with_questions(quiz_id)
+    if not quiz or not quiz.questions:
+        await bot.send_message(chat_id, "❌ هذا الكويز غير متاح حالياً.")
+        return
+
+    prefs = await _get_user_run_prefs(user_id)
+    shuffle = prefs["shuffle"] if force_shuffle is None else force_shuffle
+    timer = prefs["timer"]
+
+    questions = prepare_quiz_questions(quiz.questions, shuffle=shuffle)
+    if not questions:
+        await bot.send_message(chat_id, "❌ لا توجد أسئلة صالحة في هذا الكويز.")
+        return
+
+    global_brand = await get_quiz_branding_enabled()
+    uname = await _get_bot_username(bot)
+    branding = await get_quiz_branding_text(uname) if (quiz.use_branding and global_brand) else None
+    protect = await get_quiz_protect_content()
+
+    _cleanup_session(user_id)
+    _ACTIVE_SESSIONS[user_id] = {
+        "quiz_id": quiz.id,
+        "title": quiz.title,
+        "chat_id": chat_id,
+        "questions": questions,
+        "index": 0,
+        "score": 0,
+        "skipped": 0,
+        "timer": timer,
+        "branding": branding,
+        "protect": protect,
+        "started_at": time.monotonic(),
+        "current_poll_id": None,
+        "expected_answer": None,
+        "timeout_task": None,
+    }
+
+    stop_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏹ إنهاء الكويز", callback_data="qrun:stop")]
+    ])
+    await bot.send_message(
+        chat_id,
+        f"🚀 بدأ الكويز: <b>{html_mod.escape(quiz.title)}</b> ({len(questions)} سؤال)\n"
+        f"أجب على كل سؤال ليظهر لك التصحيح وينتقل تلقائياً للتالي:",
+        reply_markup=stop_kb,
+    )
+    await _send_next_poll(bot, user_id)
+
+
+@router.callback_query(F.data.startswith("qrun:"))
+async def quiz_run_callback(callback: CallbackQuery) -> None:
+    parts = callback.data.split(":")
+    action = parts[1]
+    user_id = callback.from_user.id
+
+    if action == "stop":
+        if user_id in _ACTIVE_SESSIONS:
+            sess = _ACTIVE_SESSIONS[user_id]
+            done = sess["index"]
+            score = sess["score"]
+            _cleanup_session(user_id)
+            await callback.message.edit_text(f"⏹ تم إنهاء الكويز. أجبت على {done} سؤال (صحيح: {score}).")
+        else:
+            await callback.message.edit_text("⏹ لا يوجد كويز نشط حالياً.")
+        await callback.answer()
+        return
+
+    quiz_id = int(parts[2])
+    prefs = await _get_user_run_prefs(user_id)
+
+    if action == "shuf":
+        prefs["shuffle"] = not prefs["shuffle"]
+        await _show_student_quiz_card(callback.message, quiz_id, user_id, edit=True)
+        await callback.answer()
+        return
+
+    if action == "timer":
+        cur = prefs["timer"]
+        idx = _TIMER_CYCLE.index(cur) if cur in _TIMER_CYCLE else 0
+        prefs["timer"] = _TIMER_CYCLE[(idx + 1) % len(_TIMER_CYCLE)]
+        await _show_student_quiz_card(callback.message, quiz_id, user_id, edit=True)
+        await callback.answer()
+        return
+
+    if action == "start":
+        await callback.answer("بالتوفيق! 🚀")
+        await _start_quiz_session(callback.bot, callback.message.chat.id, user_id, quiz_id)
+        return
+
+    if action == "start_shuf":
+        await callback.answer("بالتوفيق! 🔀")
+        await _start_quiz_session(callback.bot, callback.message.chat.id, user_id, quiz_id, force_shuffle=True)
+        return
+
+
+@router.poll_answer()
+async def quiz_poll_answer_handler(poll_answer: PollAnswer, bot: Bot) -> None:
+    poll_id = poll_answer.poll_id
+    user_id = _POLL_TO_USER.pop(poll_id, None)
+    if user_id is None:
+        return
+
+    sess = _ACTIVE_SESSIONS.get(user_id)
+    if not sess or sess.get("current_poll_id") != poll_id:
+        return
+
+    task = sess.get("timeout_task")
+    if task and not task.done():
+        task.cancel()
+    sess["timeout_task"] = None
+    sess["current_poll_id"] = None
+
+    chosen = poll_answer.option_ids[0] if poll_answer.option_ids else -1
+    if chosen == sess.get("expected_answer"):
+        sess["score"] += 1
+
+    sess["index"] += 1
+    # Short pause so the student sees the checkmark & explanation before the next poll arrives
+    await asyncio.sleep(1.2)
+    await _send_next_poll(bot, user_id)

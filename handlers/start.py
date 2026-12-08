@@ -1,3 +1,4 @@
+import html as html_mod
 import logging
 from aiogram import Router, F
 from aiogram.types import Message
@@ -40,7 +41,7 @@ async def start_handler(message: Message) -> None:
 
         if is_super:
             welcome_text = (
-                f"أهلاً بك {user.full_name} 🙋‍♂️\n\n"
+                f"أهلاً بك {html_mod.escape(user.full_name or '')} 🙋‍♂️\n\n"
                 "🔧 لوحة التحكم الخاصة بك:"
             )
             await message.answer(welcome_text, reply_markup=await _admin_kb(user.id))
@@ -49,7 +50,7 @@ async def start_handler(message: Message) -> None:
         is_admin_db = await is_admin_user(user.id)
         if is_admin_db:
             await message.answer(
-                f"أهلاً بك {user.full_name} 🙋‍♂️\n\n"
+                f"أهلاً بك {html_mod.escape(user.full_name or '')} 🙋‍♂️\n\n"
                 "أنت مشرف في البوت.\n"
                 "استخدم الأزرار أدناه للتحكم.",
                 reply_markup=await _admin_kb(user.id),
@@ -57,7 +58,7 @@ async def start_handler(message: Message) -> None:
             return
 
         await message.answer(
-            f"مرحباً {user.first_name} في نَــافِـذَة | بوت.\n"
+            f"مرحباً {html_mod.escape(user.first_name or '')} في نَــافِـذَة | بوت.\n"
             "يمكنكم إرسال الاستفسارات عن طريق نَافِذَةُ التَّوَاصُلِ، أو الحصول على المواد الدراسية عن طريق نَافِذَةُ المَوَادِّ.\n"
             "\n"
             "تابع قناتنا الرسمية لتبقى على اطلاع بكل ما هو مهم:\n"

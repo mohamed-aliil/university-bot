@@ -17,6 +17,8 @@ class ThrottlingMiddleware(BaseMiddleware):
         event: Message,
         data: Dict[str, Any],
     ) -> Any:
+        if event.from_user is None or event.chat.type != "private":
+            return
         user_id = event.from_user.id
 
         if user_id in settings.admin_ids:
