@@ -1041,12 +1041,15 @@ async def ai_user_question(message: Message, state: FSMContext) -> None:
         return
     _user_busy.add(uid)
     await state.update_data(ai_busy=True)
-    await message.bot.send_chat_action(message.chat.id, "typing")
     asyncio.create_task(_ai_bg_question(message, state))
 
 
 async def _ai_bg_question(message: Message, state: FSMContext) -> None:
     try:
+        try:
+            await message.bot.send_chat_action(message.chat.id, "typing")
+        except Exception:
+            pass
         await _ai_user_question(message, state)
     except Exception as e:
         import traceback

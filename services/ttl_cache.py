@@ -45,6 +45,11 @@ def invalidate_cache(name: str | None = None):
         _registry.pop(k, None)
 
 
+def invalidate_cache_key(name: str, *args, **kwargs) -> None:
+    """Drop a single specific cached entry without flushing other keys."""
+    _registry.pop((name, args, frozenset(kwargs.items())), None)
+
+
 def peek_cache(name: str):
     """Return the currently-cached value for the first entry named `name`
     (any args), or None when not cached. For in-place patching."""

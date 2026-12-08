@@ -3,7 +3,7 @@ import asyncio
 from sqlalchemy import select, delete, func, text
 from .database import async_session
 from services.ai_context import clear_ai_context
-from services.ttl_cache import ttl_cache, invalidate_cache, peek_cache, patch_cache
+from services.ttl_cache import ttl_cache, invalidate_cache, invalidate_cache_key, peek_cache, patch_cache
 from .models import User, Message, Attachment, AutoReply, ReplyLog, Folder, ContentItem, ContentLink, MonitoredChannel, MutedUser, SentNews, AdminNotification, QAPair, PDFContext, Article, CoursePrerequisite, CourseAlias, AILog, ErrorLog, _utcnow
 
 BOT_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".bot_active"
@@ -416,7 +416,7 @@ async def get_user(user_id: int) -> User | None:
     return await _get_user_cached(user_id)
 
 
-@ttl_cache("get_user", ttl=10.0)
+@ttl_cache("get_user", ttl=180.0)
 async def _get_user_cached(user_id: int) -> User | None:
     async with async_session() as session:
         result = await session.execute(select(User).where(User.user_id == user_id))
@@ -424,7 +424,8 @@ async def _get_user_cached(user_id: int) -> User | None:
 
 
 async def create_user(user_id: int, full_name: str, username: str | None = None) -> User:
-    invalidate_cache("get_user")
+    invalidate_cache_key("get_user", user_id)
+    invalidate_cache("get_stats")
     async with async_session() as session:
         user = User(user_id=user_id, full_name=full_name, username=username)
         session.add(user)
@@ -434,7 +435,11 @@ async def create_user(user_id: int, full_name: str, username: str | None = None)
 
 
 async def update_user(user_id: int, **kwargs) -> User | None:
-    invalidate_cache("get_user")
+    invalidate_cache_key("get_user", user_id)
+    if any(k in kwargs for k in ("is_admin", "rank", "can_reply", "can_ban", "can_manage", "can_view_logs", "can_control_bot")):
+        invalidate_cache("get_all_admins")
+    if "is_banned" in kwargs or "is_admin" in kwargs:
+        invalidate_cache("get_stats")
     async with async_session() as session:
         result = await session.execute(select(User).where(User.user_id == user_id))
         user = result.scalar_one_or_none()
@@ -450,7 +455,8 @@ async def get_or_create_user(user_id: int, full_name: str, username: str | None 
     user = await get_user(user_id)
     if user:
         if user.full_name != full_name or user.username != username:
-            await update_user(user_id, full_name=full_name, username=username)
+            # Non-blocking profile sync so /start responds immediately
+            asyncio.create_task(update_user(user_id, full_name=full_name, username=username))
         return user
     return await create_user(user_id, full_name, username)
 
@@ -471,17 +477,20 @@ async def unban_user(user_id: int) -> bool:
 
 
 async def unban_all_users() -> int:
+    from sqlalchemy import update
     async with async_session() as session:
-        result = await session.execute(select(User).where(User.is_banned == True))
-        banned_users = list(result.scalars().all())
-        count = len(banned_users)
-        for user in banned_users:
-            user.is_banned = False
+        res = await session.execute(
+            update(User).where(User.is_banned == True).values(is_banned=False)
+        )
         await session.commit()
-        return count
+        count = res.rowcount or 0
+    invalidate_cache("get_user")
+    invalidate_cache("get_stats")
+    return count
 
 
 async def mute_user_notifications(user_id: int, muted: bool = True) -> bool:
+    invalidate_cache_key("is_notifications_muted", user_id)
     async with async_session() as session:
         if muted:
             exists = await session.execute(select(MutedUser).where(MutedUser.user_id == user_id))
@@ -495,6 +504,7 @@ async def mute_user_notifications(user_id: int, muted: bool = True) -> bool:
             return result.rowcount > 0
 
 
+@ttl_cache("is_notifications_muted", ttl=120.0)
 async def is_notifications_muted(user_id: int) -> bool:
     async with async_session() as session:
         result = await session.execute(select(MutedUser).where(MutedUser.user_id == user_id))
@@ -507,6 +517,7 @@ async def get_all_users() -> list[User]:
         return list(result.scalars().all())
 
 
+@ttl_cache("get_all_admins", ttl=120.0)
 async def get_all_admins() -> list[User]:
     async with async_session() as session:
         result = await session.execute(select(User).where(User.is_admin == True))
@@ -681,7 +692,7 @@ async def get_all_autoreplies() -> list[AutoReply]:
     return await _get_all_autoreplies_cached()
 
 
-@ttl_cache("get_all_autoreplies", ttl=15.0)
+@ttl_cache("get_all_autoreplies", ttl=180.0)
 async def _get_all_autoreplies_cached() -> list[AutoReply]:
     async with async_session() as session:
         result = await session.execute(select(AutoReply))
@@ -976,7 +987,7 @@ async def get_all_materials() -> dict:
     return await _get_all_materials_cached()
 
 
-@ttl_cache("get_all_materials", ttl=60.0)
+@ttl_cache("get_all_materials", ttl=600.0)
 async def _get_all_materials_cached() -> dict:
     async with async_session() as session:
         folders = (await session.execute(select(Folder))).scalars().all()

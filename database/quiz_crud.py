@@ -6,6 +6,12 @@ from sqlalchemy.orm import selectinload
 from .database import async_session
 from .models import QuizFolder, Quiz, QuizQuestion, QuizAttempt
 from .crud import get_bot_setting, set_bot_setting
+from services.ttl_cache import ttl_cache, invalidate_cache
+
+
+def _invalidate_quiz_caches() -> None:
+    for name in ("quiz_folders", "quiz_folder", "quizzes_in_folder", "quiz_with_questions"):
+        invalidate_cache(name)
 
 QUIZ_HIDDEN_FILE = Path(__file__).parent.parent / "data" / ".quiz_hidden"
 QUIZ_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".quiz_inactive"
@@ -200,9 +206,11 @@ async def add_quiz_folder(name: str, parent_id: int | None = None) -> QuizFolder
         session.add(folder)
         await session.commit()
         await session.refresh(folder)
-        return folder
+    _invalidate_quiz_caches()
+    return folder
 
 
+@ttl_cache("quiz_folders", ttl=300.0)
 async def get_quiz_folders(parent_id: int | None = None) -> list[QuizFolder]:
     async with async_session() as session:
         if parent_id is None:
@@ -213,6 +221,7 @@ async def get_quiz_folders(parent_id: int | None = None) -> list[QuizFolder]:
         return list(result.scalars().all())
 
 
+@ttl_cache("quiz_folder", ttl=300.0)
 async def get_quiz_folder(folder_id: int) -> QuizFolder | None:
     async with async_session() as session:
         result = await session.execute(select(QuizFolder).where(QuizFolder.id == folder_id))
@@ -227,7 +236,8 @@ async def rename_quiz_folder(folder_id: int, new_name: str) -> bool:
             return False
         folder.name = new_name.strip()
         await session.commit()
-        return True
+    _invalidate_quiz_caches()
+    return True
 
 
 async def remove_quiz_folder(folder_id: int) -> bool:
@@ -245,7 +255,8 @@ async def remove_quiz_folder(folder_id: int) -> bool:
             return False
         await _delete_recursive(folder_id)
         await session.commit()
-        return True
+    _invalidate_quiz_caches()
+    return True
 
 
 # ─── Quizzes & Questions CRUD ───
@@ -280,9 +291,11 @@ async def create_quiz_with_questions(
 
         await session.commit()
         await session.refresh(quiz)
-        return quiz
+    _invalidate_quiz_caches()
+    return quiz
 
 
+@ttl_cache("quizzes_in_folder", ttl=300.0)
 async def get_quizzes_in_folder(folder_id: int) -> list[Quiz]:
     async with async_session() as session:
         stmt = (
@@ -295,6 +308,7 @@ async def get_quizzes_in_folder(folder_id: int) -> list[Quiz]:
         return list(result.scalars().all())
 
 
+@ttl_cache("quiz_with_questions", ttl=300.0)
 async def get_quiz_with_questions(quiz_id: int) -> Quiz | None:
     async with async_session() as session:
         stmt = (
@@ -314,7 +328,8 @@ async def rename_quiz(quiz_id: int, new_title: str) -> bool:
             return False
         quiz.title = new_title.strip()
         await session.commit()
-        return True
+    _invalidate_quiz_caches()
+    return True
 
 
 async def toggle_quiz_branding(quiz_id: int) -> bool | None:
@@ -325,7 +340,9 @@ async def toggle_quiz_branding(quiz_id: int) -> bool | None:
             return None
         quiz.use_branding = not bool(quiz.use_branding)
         await session.commit()
-        return quiz.use_branding
+        new_val = quiz.use_branding
+    _invalidate_quiz_caches()
+    return new_val
 
 
 async def remove_quiz(quiz_id: int) -> bool:
@@ -336,7 +353,8 @@ async def remove_quiz(quiz_id: int) -> bool:
             return False
         await session.delete(quiz)
         await session.commit()
-        return True
+    _invalidate_quiz_caches()
+    return True
 
 
 # ─── Attempts & Stats ───

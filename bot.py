@@ -8,7 +8,7 @@ import re as _re
 import time as _time
 import traceback
 
-from services.gemini import LAST_AI_MS
+from services.gemini import LAST_AI_MS, close_http_session
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -55,15 +55,26 @@ async def on_startup(app: web.Application) -> None:
         user = await get_user(aid)
         if user:
             await set_admin(aid, True, rank="super_admin")
-            await set_permission(aid, "can_reply", True)
-            await set_permission(aid, "can_ban", True)
-            await set_permission(aid, "can_manage", True)
-            await set_permission(aid, "can_view_logs", True)
-            await set_permission(aid, "can_control_bot", True)
+    # Pre-warm hot caches in the background so first users respond in ~0ms
+    async def _warm_caches() -> None:
+        try:
+            from database.crud import get_all_materials, get_unread_count, get_all_autoreplies
+            from database.quiz_crud import get_quiz_folders
+            await asyncio.gather(
+                get_all_materials(),
+                get_unread_count(),
+                get_all_autoreplies(),
+                get_quiz_folders(None),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
+    asyncio.create_task(_warm_caches())
     logger.info("Bot ready.")
 
 
 async def on_shutdown(app: web.Application) -> None:
+    await close_http_session()
     await app["bot"].delete_webhook()
 
 

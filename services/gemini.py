@@ -7,6 +7,24 @@ from config import settings
 
 logger = logging.getLogger(__name__)
 
+# Shared persistent aiohttp session to reuse TCP/TLS connections across AI requests
+_HTTP_SESSION: aiohttp.ClientSession | None = None
+
+
+def _get_http_session() -> aiohttp.ClientSession:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None or _HTTP_SESSION.closed:
+        connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=600, keepalive_timeout=60)
+        _HTTP_SESSION = aiohttp.ClientSession(connector=connector)
+    return _HTTP_SESSION
+
+
+async def close_http_session() -> None:
+    global _HTTP_SESSION
+    if _HTTP_SESSION is not None and not _HTTP_SESSION.closed:
+        await _HTTP_SESSION.close()
+    _HTTP_SESSION = None
+
 # Token bucket rate limiters per API key: 30 tokens max, refill 0.5/sec (30 RPM)
 _tokens: dict[str, float] = {}
 _last_refill: dict[str, float] = {}
@@ -174,7 +192,8 @@ async def _call_groq(
             }
             try:
                 await _wait_for_rate_limit(api_key)
-                async with aiohttp.ClientSession() as session:
+                session = _get_http_session()
+                if True:
                     async with session.post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         json=payload,
@@ -266,7 +285,8 @@ async def _call_gemini(
             "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
         }
         try:
-            async with aiohttp.ClientSession() as session:
+            session = _get_http_session()
+            if True:
                 async with session.post(
                     url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
                 ) as resp:
@@ -359,7 +379,8 @@ async def _call_groq_stream(prompt: str, system_prompt: str, api_key: str, on_ch
             try:
                 await _wait_for_rate_limit(api_key)
                 full = []
-                async with aiohttp.ClientSession() as session:
+                session = _get_http_session()
+                if True:
                     async with session.post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         json=payload,
@@ -431,7 +452,8 @@ async def _call_gemini_stream(prompt: str, system_prompt: str, api_key: str, on_
         }
         try:
             full = []
-            async with aiohttp.ClientSession() as session:
+            session = _get_http_session()
+            if True:
                 async with session.post(
                     url, json=payload, timeout=aiohttp.ClientTimeout(total=30)
                 ) as resp:
@@ -497,7 +519,8 @@ async def call_groq_vision(prompt: str, image_b64: str) -> str | None:
                         ],
                         "max_tokens": 2048,
                     }
-                    async with aiohttp.ClientSession() as session:
+                    session = _get_http_session()
+                    if True:
                         async with session.post(
                             "https://api.groq.com/openai/v1/chat/completions",
                             json=payload, headers=headers,
