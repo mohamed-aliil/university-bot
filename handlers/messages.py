@@ -214,11 +214,11 @@ async def cancel_contact_cb(callback: CallbackQuery, state: FSMContext) -> None:
     except Exception:
         pass
     user = callback.from_user
-    if user.id in settings.admin_ids or await is_admin_user(user.id):
+    if not is_in_user_mode(user.id) and (user.id in settings.admin_ids or await is_admin_user(user.id)):
         from handlers.admin import admin_main_keyboard
         await callback.message.answer("🔝 القائمة الرئيسية", reply_markup=await admin_main_keyboard(user.id))
     else:
-        await callback.message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
+        await callback.message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard(user.id))
     await callback.answer()
 
 
@@ -226,7 +226,7 @@ async def cancel_contact_cb(callback: CallbackQuery, state: FSMContext) -> None:
 async def handle_all_messages(message: Message, state: FSMContext) -> None:
     user = message.from_user
 
-    if user.id in settings.admin_ids or await is_admin_user(user.id):
+    if not is_in_user_mode(user.id) and (user.id in settings.admin_ids or await is_admin_user(user.id)):
         return
 
     if await is_banned(user.id):
@@ -234,7 +234,7 @@ async def handle_all_messages(message: Message, state: FSMContext) -> None:
 
     if message.text and message.text.strip() in ("رجوع",):
         await state.clear()
-        await message.answer("تم الرجوع.", reply_markup=main_keyboard())
+        await message.answer("تم الرجوع.", reply_markup=main_keyboard(user.id))
         return
 
     if message.text and message.text.strip() == "/start":
@@ -428,10 +428,10 @@ async def handle_during_confirmation(message: Message, state: FSMContext) -> Non
         from handlers.start import _admin_kb
         is_super = user.id in settings.admin_ids
         is_admin_db = await is_admin_user(user.id)
-        if is_super or is_admin_db:
+        if not is_in_user_mode(user.id) and (is_super or is_admin_db):
             await message.answer("تم الإلغاء.", reply_markup=await _admin_kb(user.id))
         else:
-            await message.answer("تم الإلغاء.", reply_markup=main_keyboard())
+            await message.answer("تم الإلغاء.", reply_markup=main_keyboard(user.id))
         return
     await message.answer("⚠️ الرجاء استخدام الأزرار أسفل الرسالة السابقة للتأكيد أو الإلغاء.")
 
@@ -439,7 +439,7 @@ async def handle_during_confirmation(message: Message, state: FSMContext) -> Non
 @router.message(F.text)
 async def catch_all(message: Message, state: FSMContext) -> None:
     user = message.from_user
-    if user.id in settings.admin_ids or await is_admin_user(user.id):
+    if not is_in_user_mode(user.id) and (user.id in settings.admin_ids or await is_admin_user(user.id)):
         from handlers.admin import admin_main_keyboard
         kb = await admin_main_keyboard(user.id)
         await message.answer("🔧 مرحباً بك في لوحة التحكم.", reply_markup=kb)
@@ -451,5 +451,5 @@ async def catch_all(message: Message, state: FSMContext) -> None:
         return
     await message.answer(
         "👋 الرجاء استخدام الأزرار أدناه للتواصل.",
-        reply_markup=main_keyboard(),
+        reply_markup=main_keyboard(user.id),
     )

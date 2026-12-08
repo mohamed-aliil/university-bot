@@ -993,7 +993,7 @@ class SState(StatesGroup):
 @router.message(F.text == "نَافِذَةُ المَوَادَ")
 async def student_browse(message: Message, state: FSMContext) -> None:
     user = message.from_user
-    if user.id in settings.admin_ids or await is_admin_user(user.id):
+    if not is_in_user_mode(user.id) and (user.id in settings.admin_ids or await is_admin_user(user.id)):
         from handlers.admin import admin_main_keyboard
         await state.clear()
         await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(user.id))
@@ -1062,11 +1062,11 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
             username=user.username,
         )
         is_super = user.id in settings.admin_ids
-        if is_super or await is_admin_user(user.id):
+        if not is_in_user_mode(user.id) and (is_super or await is_admin_user(user.id)):
             await message.answer("مرحباً.", reply_markup=await _admin_kb(user.id))
         else:
             from keyboards.reply import main_keyboard
-            await message.answer("مرحباً.", reply_markup=main_keyboard())
+            await message.answer("مرحباً.", reply_markup=main_keyboard(user.id))
         return
 
     data = await state.get_data()
@@ -1132,11 +1132,11 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
                 from handlers.ai import ai_user_start
                 await ai_user_start(message, state)
                 return
-            if await is_admin_user(message.from_user.id) or message.from_user.id in settings.admin_ids:
+            if not is_in_user_mode(message.from_user.id) and (await is_admin_user(message.from_user.id) or message.from_user.id in settings.admin_ids):
                 from handlers.admin import settings_button, admin_main_keyboard
                 await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(message.from_user.id))
             else:
-                await message.answer("القائمة الرئيسية", reply_markup=main_keyboard())
+                await message.answer("القائمة الرئيسية", reply_markup=main_keyboard(message.from_user.id))
             return
         await message.answer(
             f"⚠️ '{text}' غير موجود. تم تحديث القائمة:",
