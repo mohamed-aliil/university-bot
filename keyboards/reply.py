@@ -38,8 +38,7 @@ def admin_keyboard(unread_count: int = 0) -> ReplyKeyboardMarkup:
     msgs_btn = f"الطلبات المرسلة ({unread_count})"
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="نَافِذَةُ المَوَادَ")],
-            [KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
+            [KeyboardButton(text="نَافِذَةُ المَوَادَ"), KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
             [KeyboardButton(text=msgs_btn)],
             [KeyboardButton(text="التواصل")],
             [KeyboardButton(text="نَافِذَة الـ AI"), KeyboardButton(text="تحديث")],
@@ -58,8 +57,7 @@ def admin_kb(user_id: int, unread_count: int = 0) -> ReplyKeyboardMarkup:
 def super_admin_keyboard(unread_count: int = 0, show_admins: bool = True) -> ReplyKeyboardMarkup:
     msgs_btn = f"الطلبات المرسلة ({unread_count})"
     kb = [
-        [KeyboardButton(text="نَافِذَةُ المَوَادَ")],
-        [KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
+        [KeyboardButton(text="نَافِذَةُ المَوَادَ"), KeyboardButton(text="نَافِذَةُ الكُوِيزَات")],
         [KeyboardButton(text=msgs_btn), KeyboardButton(text="الإدارة")],
         [KeyboardButton(text="التواصل"), KeyboardButton(text="الإعدادات")],
         [KeyboardButton(text="نَافِذَة الـ AI"), KeyboardButton(text="تحديث")],
