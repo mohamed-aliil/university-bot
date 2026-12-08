@@ -305,3 +305,14 @@ class QuizAttempt(Base):
     total = Column(Integer, default=0)
     duration_sec = Column(Integer, default=0)
     created_at = Column(DateTime, default=_utcnow)
+
+
+class SheetIndex(Base):
+    __tablename__ = "sheet_indices"
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    content_item_id = Column(Integer, ForeignKey("content_items.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    folder_path = Column(String(512), nullable=False)
+    item_title = Column(String(255), nullable=False)
+    links_signature = Column(String(512), nullable=False, default="")
+    content = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=_utcnow)

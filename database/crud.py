@@ -4,7 +4,7 @@ from sqlalchemy import select, delete, func, text
 from .database import async_session
 from services.ai_context import clear_ai_context
 from services.ttl_cache import ttl_cache, invalidate_cache, invalidate_cache_key, peek_cache, patch_cache
-from .models import User, Message, Attachment, AutoReply, ReplyLog, Folder, ContentItem, ContentLink, MonitoredChannel, MutedUser, SentNews, AdminNotification, QAPair, PDFContext, Article, CoursePrerequisite, CourseAlias, AILog, ErrorLog, _utcnow
+from .models import User, Message, Attachment, AutoReply, ReplyLog, Folder, ContentItem, ContentLink, MonitoredChannel, MutedUser, SentNews, AdminNotification, QAPair, PDFContext, Article, CoursePrerequisite, CourseAlias, AILog, ErrorLog, SheetIndex, _utcnow
 
 BOT_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".bot_active"
 BOT_STOP_NOTIFY_FILE = Path(__file__).parent.parent / "data" / ".bot_stop_notify"
@@ -1049,10 +1049,12 @@ async def add_content_item(folder_id: int, title: str = None) -> ContentItem:
 async def remove_content_item(item_id: int) -> bool:
     clear_ai_context()
     invalidate_cache("get_all_articles")
+    invalidate_cache("get_all_sheet_indices")
     async with async_session() as session:
         obj = await session.get(ContentItem, item_id)
         if not obj:
             return False
+        await session.execute(delete(SheetIndex).where(SheetIndex.content_item_id == item_id))
         ititle = (obj.title or "").strip()
         fobj = await session.get(Folder, obj.folder_id) if obj.folder_id else None
         fname = (fobj.name or "").strip() if fobj else ""
@@ -1588,3 +1590,83 @@ async def delete_alias(alias_id: int) -> bool:
         await session.delete(obj)
         await session.commit()
         return True
+
+
+# ─── Dedicated Sheet Knowledge Index (separate from Articles) ───
+
+@ttl_cache("get_all_sheet_indices", ttl=120.0)
+async def get_all_sheet_indices() -> list[SheetIndex]:
+    async with async_session() as session:
+        result = await session.execute(select(SheetIndex).order_by(SheetIndex.content_item_id))
+        return list(result.scalars().all())
+
+
+async def upsert_sheet_index(
+    content_item_id: int,
+    folder_path: str,
+    item_title: str,
+    links_signature: str,
+    content: str,
+    append: bool = False,
+) -> SheetIndex:
+    async with async_session() as session:
+        existing = (
+            await session.execute(
+                select(SheetIndex).where(SheetIndex.content_item_id == content_item_id)
+            )
+        ).scalar_one_or_none()
+        if existing:
+            existing.folder_path = folder_path[:500]
+            existing.item_title = item_title[:250]
+            if links_signature:
+                existing.links_signature = links_signature[:500]
+            if append and existing.content and content[:120] not in existing.content:
+                existing.content = (existing.content + "\n\n" + content)[:24000]
+            else:
+                existing.content = content[:24000]
+            existing.updated_at = _utcnow()
+            await session.commit()
+            await session.refresh(existing)
+            row = existing
+        else:
+            row = SheetIndex(
+                content_item_id=content_item_id,
+                folder_path=folder_path[:500],
+                item_title=item_title[:250],
+                links_signature=(links_signature or "")[:500],
+                content=content[:24000],
+                updated_at=_utcnow(),
+            )
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+    clear_ai_context()
+    return row
+
+
+async def cleanup_orphan_sheet_indices(valid_item_ids: set[int]) -> int:
+    """Remove SheetIndex entries whose ContentItem is no longer in the Materials tree,
+    and purge legacy auto-generated '📘 شيت:' entries from Articles."""
+    removed = 0
+    async with async_session() as session:
+        all_idx = (await session.execute(select(SheetIndex))).scalars().all()
+        for row in all_idx:
+            if row.content_item_id not in valid_item_ids:
+                await session.delete(row)
+                removed += 1
+        legacy_arts = (
+            await session.execute(
+                select(Article).where(
+                    (Article.title.like("📘 شيت:%"))
+                    | (Article.title == "📚 الفهرس الشامل لشيتات وملفات المواد في القنوات")
+                )
+            )
+        ).scalars().all()
+        for la in legacy_arts:
+            await session.delete(la)
+            removed += 1
+        if removed:
+            await session.commit()
+    if removed:
+        clear_ai_context()
+    return removed

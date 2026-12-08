@@ -741,16 +741,6 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
         if not ch_store or not mid_store:
             return False
 
-        try:
-            from handlers.ai import index_single_sheet_message
-            item_obj = await get_content_item(item_id)
-            folder_obj = await get_folder(item_obj.folder_id) if item_obj else None
-            fname = folder_obj.name if folder_obj else "مادة"
-            ititle = (item_obj.title if item_obj else None) or "شيت"
-            await index_single_sheet_message(message.bot, message, fname, ititle)
-        except Exception as idx_err:
-            logger.warning("Auto-index forwarded message failed: %s", idx_err)
-
         await add_content_link(item_id, url_store, str(ch_store), int(mid_store))
         await save_admin_action(
             message.from_user.id,
@@ -758,6 +748,14 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
             "add_link_content",
             f"🔗 محتوى #{item_id}: {url_store[:80]}",
         )
+        # Index directly in background from captured message (0 chat forwards, 0 deletes, instant!)
+        try:
+            from handlers.ai import index_single_sheet_message, snapshot_sheet_message_meta
+            snap = snapshot_sheet_message_meta(message)
+            if snap:
+                _spawn(index_single_sheet_message(message.bot, None, "مادة", "شيت", item_id=item_id, meta=snap))
+        except Exception as idx_err:
+            logger.warning("Auto-index forwarded message failed: %s", idx_err)
         return True
     except Exception as e:
         logger.warning("_extract_and_save_forwarded_message failed: %s", e)
@@ -938,28 +936,26 @@ async def _add_one_link(message: Message, item_id: int, url: str) -> bool:
             return False
         ch, msg_id = match.group(1), int(match.group(2))
         chat_id = _resolve_chat_id(ch)
+        await add_content_link(item_id, url, str(chat_id), msg_id)
+        await save_admin_action(message.from_user.id, message.from_user.full_name or "",
+                                "add_link_content", f"🔗 محتوى #{item_id}: {url[:80]}")
         try:
             fwd = await message.bot.forward_message(
                 chat_id=message.chat.id,
                 from_chat_id=chat_id,
                 message_id=msg_id,
+                disable_notification=True,
             )
+            from handlers.ai import index_single_sheet_message, snapshot_sheet_message_meta
+            snap = snapshot_sheet_message_meta(fwd)
             try:
-                from handlers.ai import index_single_sheet_message
-                item_obj = await get_content_item(item_id)
-                folder_obj = await get_folder(item_obj.folder_id) if item_obj else None
-                fname = folder_obj.name if folder_obj else "مادة"
-                ititle = (item_obj.title if item_obj else None) or "شيت"
-                await index_single_sheet_message(message.bot, fwd, fname, ititle)
-            except Exception as idx_err:
-                logger.warning("Auto-index sheet on add_link failed: %s", idx_err)
-            if not (fwd.photo or fwd.video or fwd.document or fwd.audio or fwd.voice or fwd.animation or fwd.poll):
                 await fwd.delete()
+            except Exception:
+                pass
+            if snap:
+                _spawn(index_single_sheet_message(message.bot, None, "مادة", "شيت", item_id=item_id, meta=snap))
         except Exception:
             pass
-        await add_content_link(item_id, url, str(chat_id), msg_id)
-        await save_admin_action(message.from_user.id, message.from_user.full_name or "",
-                                "add_link_content", f"🔗 محتوى #{item_id}: {url[:80]}")
         return True
     except Exception as e:
         logger.warning("add_one_link failed for %s: %s", url[:60], e)

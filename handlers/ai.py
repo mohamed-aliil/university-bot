@@ -18,7 +18,8 @@ from database.crud import (add_qa, update_qa, delete_qa, get_all_qa, save_pdf_co
                              ban_user, unban_user, get_user, add_alias,
                              get_all_aliases, has_agreed_ai, set_agreed_ai, log_ai_action,
                              add_autoreply, remove_autoreply, get_all_autoreplies, get_all_users, get_all_materials,
-                             get_stats, get_all_user_messages, get_admin_permissions, save_admin_action)
+                             get_stats, get_all_user_messages, get_admin_permissions, save_admin_action,
+                             get_all_sheet_indices, upsert_sheet_index, cleanup_orphan_sheet_indices)
 from keyboards.reply import ai_admin_keyboard, ai_qa_keyboard, ai_articles_keyboard, ai_user_keyboard, main_keyboard, cancel_keyboard, smart_mode_keyboard, agreement_keyboard
 from services.gemini import call_gemini, call_groq_vision
 from services.ai_context import get_cached_context, clear_ai_context
@@ -189,10 +190,12 @@ def _select_relevant_context(q: str, history: list[dict], ctx: dict, max_article
                 score += 1
         return score
 
-    qa_limit = 900 if compact else 10000
+    qa_limit = 800 if compact else 10000
     mat_limit = 900 if compact else 12000
-    pre_limit = 600 if compact else 8000
-    pdf_limit = 600 if compact else 12000
+    pre_limit = 500 if compact else 8000
+    pdf_limit = 500 if compact else 10000
+    art_limit = 1100 if compact else max_articles_chars
+    sheet_limit = 2300 if compact else 28000
 
     # 1) Prioritize Q&A pairs
     qa_items = ctx.get("qa_items") or []
@@ -226,8 +229,8 @@ def _select_relevant_context(q: str, history: list[dict], ctx: dict, max_article
         for aid, title, content in scored_arts:
             clean_c = (content or "").strip()
             block = f"---\n📰 مقال ({aid}) {title}:\n{clean_c[:per_art_max]}\n"
-            if used_chars + len(block) > max_articles_chars:
-                remaining = max_articles_chars - used_chars
+            if used_chars + len(block) > art_limit:
+                remaining = art_limit - used_chars
                 if remaining > 250:
                     art_blocks.append(block[:remaining] + "...")
                 break
@@ -236,6 +239,69 @@ def _select_relevant_context(q: str, history: list[dict], ctx: dict, max_article
         articles_context = "\n".join(art_blocks)
     else:
         articles_context = "لا توجد مقالات مضافة بعد."
+
+    # 2b) Dedicated Sheet Knowledge Index (strictly from Materials tree, separate from Articles!)
+    sheet_items = ctx.get("sheet_items") or []
+    if sheet_items:
+        def _score_sheet(sh):
+            cid, fpath, ititle, body = sh
+            if not keywords:
+                return 0
+            header_norm = _normalize_ar(f"{fpath} {ititle}")
+            body_norm = _normalize_ar(body)
+            sc = 0
+            for kw in keywords:
+                if kw in header_norm:
+                    sc += 8
+                if kw in body_norm:
+                    sc += 1
+            return sc
+
+        def _focus_sheet_paragraphs(body: str, max_chars: int) -> str:
+            text_b = (body or "").strip()
+            if len(text_b) <= max_chars or not keywords:
+                return text_b[:max_chars]
+            paras = [p.strip() for p in re.split(r"\n{2,}", text_b) if p.strip()]
+            if len(paras) <= 1:
+                return text_b[:max_chars]
+            # Always keep the first summary/heading paragraph, then rank remaining by keyword hits
+            ranked = [paras[0]] + [
+                p for _, p in sorted(
+                    enumerate(paras[1:]),
+                    key=lambda iv: (sum(2 for kw in keywords if kw in _normalize_ar(iv[1])), -iv[0]),
+                    reverse=True,
+                )
+            ]
+            out_p = []
+            used_p = 0
+            for p in ranked:
+                if used_p + len(p) + 2 > max_chars:
+                    rem = max_chars - used_p
+                    if rem > 160:
+                        out_p.append(p[:rem] + "…")
+                    break
+                out_p.append(p)
+                used_p += len(p) + 2
+            return "\n\n".join(out_p)
+
+        scored_sheets = sorted(sheet_items, key=lambda s: (_score_sheet(s), -s[0]), reverse=True)
+        catalog_short = " | ".join(f"[ID:{cid}] {fp}/{it}" for cid, fp, it, _ in scored_sheets[: (18 if compact else 80)])
+        sheet_blocks = [f"📚 فهرس الشيتات المفهرسة في الشجرة ({len(sheet_items)} شيت): {catalog_short}\n"]
+        used_sh = len(sheet_blocks[0])
+        per_sheet_max = 1100 if compact else 8000
+        for cid, fpath, ititle, sbody in scored_sheets:
+            focused = _focus_sheet_paragraphs(sbody, per_sheet_max)
+            sblock = f"---\n📘 شيت [ID:{cid}] ({fpath} / {ititle}):\n{focused}\n"
+            if used_sh + len(sblock) > sheet_limit:
+                rem = sheet_limit - used_sh
+                if rem > 220:
+                    sheet_blocks.append(sblock[:rem] + "…")
+                break
+            sheet_blocks.append(sblock)
+            used_sh += len(sblock)
+        sheets_context = "\n".join(sheet_blocks)
+    else:
+        sheets_context = "لم يتم تحليل شيتات الشجرة بعد."
 
     # 3) Filter/prioritize Materials tree when in compact mode
     raw_materials = ctx.get("materials", "لا توجد مواد بعد.")
@@ -290,6 +356,7 @@ def _select_relevant_context(q: str, history: list[dict], ctx: dict, max_article
         "qa": qa_context,
         "materials": materials_context,
         "articles": articles_context,
+        "sheets": sheets_context,
         "pdf": pdf_context,
         "prereqs": prereqs_context,
         "aliases": aliases_context,
@@ -427,12 +494,20 @@ async def _build_static_context() -> dict:
     if aliases_list:
         aliases_context = "📌 الأسماء البديلة للمواد (المستخدمون يسألون بها):\n" + aliases_context
 
+    try:
+        sheet_rows = await get_all_sheet_indices()
+    except Exception as e:
+        logger.error("AI: get_all_sheet_indices failed: %s", e)
+        sheet_rows = []
+    sheet_items = [(s.content_item_id, s.folder_path, s.item_title, s.content) for s in sheet_rows]
+
     return {
         "qa": qa_context,
         "qa_items": qa_items,
         "materials": materials_context,
         "articles": articles_context,
         "article_items": article_items,
+        "sheet_items": sheet_items,
         "pdf": pdf_context,
         "pdf_items": pdf_items,
         "prereqs": prereqs_context,
@@ -693,112 +768,213 @@ async def ai_upload_pdf_file(message: Message, state: FSMContext) -> None:
     await message.answer(f"✅ تم رفع {name} واستخراج النص وحفظه في ذاكرة الـ AI بنجاح.", reply_markup=ai_admin_keyboard())
 
 
-async def index_single_sheet_message(bot, msg_obj, folder_name: str, item_title: str) -> str | None:
-    """Extract text/PDF/image content from a channel sheet post and save/update it as an AI Article."""
+def snapshot_sheet_message_meta(msg_obj) -> dict | None:
+    """Capture lightweight file_ids/text from a Telegram Message in <1ms so any temp forward
+    can be deleted IMMEDIATELY before downloading/parsing PDFs."""
     if not msg_obj:
         return None
-    parts_extracted: list[str] = []
     txt = (getattr(msg_obj, "text", None) or getattr(msg_obj, "caption", None) or "").strip()
-    if txt:
-        parts_extracted.append(f"وصف المنشور:\n{txt}")
-
     poll = getattr(msg_obj, "poll", None)
+    poll_data = None
     if poll:
         opts_lines = []
         correct_idx = getattr(poll, "correct_option_id", None)
         for idx, opt in enumerate(getattr(poll, "options", []) or []):
-            marker = " ✅ (الإجابة الصحيحة)" if (correct_idx is not None and idx == correct_idx) else ""
+            marker = " (الإجابة الصحيحة)" if (correct_idx is not None and idx == correct_idx) else ""
             opts_lines.append(f"  {idx + 1}. {opt.text}{marker}")
-        poll_info = f"📊 استبيان / سؤال كويز:\nالسؤال: {poll.question}\nالخيارات:\n" + "\n".join(opts_lines)
+        poll_info = f"سؤال/كويز: {poll.question}\n" + "\n".join(opts_lines)
         if getattr(poll, "explanation", None):
-            poll_info += f"\nالشرح/التوضيح: {poll.explanation}"
-        parts_extracted.append(poll_info)
+            poll_info += f"\nالشرح: {poll.explanation}"
+        poll_data = poll_info
 
     doc = getattr(msg_obj, "document", None)
-    if doc and (doc.file_name or "").lower().endswith(".pdf") and (doc.file_size or 0) < 18_000_000:
-        try:
-            import fitz
-            finfo = await bot.get_file(doc.file_id)
-            fbytes_io = await bot.download_file(finfo.file_path)
-            raw_pdf = fbytes_io.read()
-            pages = []
-            with fitz.open(stream=raw_pdf, filetype="pdf") as pdf_doc:
-                for p in pdf_doc:
-                    pt = p.get_text()
-                    if pt and pt.strip():
-                        pages.append(pt.strip())
-            pdf_str = "\n".join(pages).strip()
-            if pdf_str:
-                parts_extracted.append(f"محتوى ملف PDF ({doc.file_name}):\n{pdf_str[:8000]}")
-        except Exception as e:
-            logger.warning("index_single_sheet_message PDF extract failed for %s/%s: %s", folder_name, item_title, e)
+    doc_info = None
+    if doc and doc.file_id:
+        doc_info = {
+            "file_id": doc.file_id,
+            "file_name": doc.file_name or "file",
+            "file_size": doc.file_size or 0,
+        }
 
     photo_list = getattr(msg_obj, "photo", None)
-    if photo_list and not parts_extracted:
+    photo_id = None
+    if photo_list:
+        ph = photo_list[-2] if len(photo_list) >= 2 else photo_list[-1]
+        photo_id = ph.file_id
+
+    if not (txt or poll_data or doc_info or photo_id):
+        return None
+    return {
+        "text": txt,
+        "poll": poll_data,
+        "doc": doc_info,
+        "photo_id": photo_id,
+    }
+
+
+def _compact_academic_text(raw_text: str, max_chars: int = 12000) -> str:
+    """Clean redundant blank lines/page numbers from PDF text while preserving headings,
+    definitions, bullets, formulas, and all pages evenly."""
+    lines = []
+    seen_short: set[str] = set()
+    for ln in (raw_text or "").splitlines():
+        s = re.sub(r"[ \t]+", " ", ln).strip()
+        if not s or s.isdigit():
+            continue
+        # Deduplicate repeated running headers/footers across PDF pages
+        if len(s) < 55:
+            if s in seen_short and len(lines) > 8:
+                continue
+            seen_short.add(s)
+        lines.append(s)
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    # Sample evenly across beginning, middle, and end of long PDFs so no chapter is missed
+    chunk = max_chars // 3
+    mid = len(joined) // 2
+    return (
+        joined[:chunk]
+        + "\n\n...\n\n"
+        + joined[max(chunk, mid - chunk // 2): mid + chunk // 2]
+        + "\n\n...\n\n"
+        + joined[-chunk:]
+    )
+
+
+async def extract_sheet_text_from_meta(bot, meta: dict) -> str:
+    """Extract clean structured knowledge from captured message metadata (no chat forwards!)."""
+    if not meta:
+        return ""
+    parts_extracted: list[str] = []
+    if meta.get("text"):
+        parts_extracted.append(f"الوصف:\n{meta['text']}")
+    if meta.get("poll"):
+        parts_extracted.append(meta["poll"])
+
+    doc = meta.get("doc")
+    if doc:
+        fname = doc["file_name"]
+        low_name = fname.lower()
+        if low_name.endswith(".pdf") and doc["file_size"] < 20_000_000:
+            try:
+                import fitz
+                finfo = await bot.get_file(doc["file_id"])
+                fbytes_io = await bot.download_file(finfo.file_path)
+                raw_pdf = fbytes_io.read()
+                pages = []
+                with fitz.open(stream=raw_pdf, filetype="pdf") as pdf_doc:
+                    for pno, p in enumerate(pdf_doc, 1):
+                        pt = p.get_text()
+                        if pt and pt.strip():
+                            pages.append(f"[صفحة {pno}]\n{pt.strip()}")
+                pdf_str = _compact_academic_text("\n\n".join(pages), max_chars=12000)
+                if pdf_str:
+                    parts_extracted.append(f"ملف ({fname}):\n{pdf_str}")
+                else:
+                    parts_extracted.append(f"ملف مرفق: {fname} (PDF مصوّر)")
+            except Exception as e:
+                logger.warning("PDF extract failed for %s: %s", fname, e)
+                parts_extracted.append(f"ملف مرفق: {fname}")
+        elif low_name.endswith(".txt") and doc["file_size"] < 5_000_000:
+            try:
+                finfo = await bot.get_file(doc["file_id"])
+                fbytes_io = await bot.download_file(finfo.file_path)
+                txt_body = fbytes_io.read().decode("utf-8", errors="ignore")
+                parts_extracted.append(f"ملف ({fname}):\n{_compact_academic_text(txt_body, 10000)}")
+            except Exception:
+                parts_extracted.append(f"ملف مرفق: {fname}")
+        else:
+            parts_extracted.append(f"ملف مرفق: {fname}")
+
+    if meta.get("photo_id") and not parts_extracted:
         try:
             import base64
-            ph = photo_list[-2] if len(photo_list) >= 2 else photo_list[-1]
-            finfo = await bot.get_file(ph.file_id)
+            finfo = await bot.get_file(meta["photo_id"])
             fbytes_io = await bot.download_file(finfo.file_path)
             b64 = base64.b64encode(fbytes_io.read()).decode()
             if len(b64) < 15_000_000:
-                vis_text = await call_groq_vision("استخرج كل النصوص والعناوين والأسئلة الموجودة في صورة هذا الشيت الدراسي بالعربية بدقة:", b64)
+                vis_text = await call_groq_vision(
+                    "استخرج النصوص والعناوين والتعريفات الموجودة في صورة هذا الشيت الدراسي بدقة:",
+                    b64,
+                )
                 if vis_text:
-                    parts_extracted.append(f"محتوى صورة الشيت:\n{vis_text[:4000]}")
+                    parts_extracted.append(f"محتوى الصورة:\n{vis_text[:5000]}")
         except Exception as e:
-            logger.warning("index_single_sheet_message photo extract failed: %s", e)
+            logger.warning("Photo sheet extract failed: %s", e)
 
-    if not parts_extracted:
+    return "\n\n".join(parts_extracted).strip()
+
+
+async def index_single_sheet_message(
+    bot,
+    msg_obj,
+    folder_name: str,
+    item_title: str,
+    item_id: int | None = None,
+    meta: dict | None = None,
+) -> str | None:
+    """Index a single message directly into the dedicated SheetIndex table (never into Articles!)."""
+    snap = meta or snapshot_sheet_message_meta(msg_obj)
+    if not snap:
         return None
 
-    raw_combined = "\n\n".join(parts_extracted)
-    ai_summary = ""
-    if len(raw_combined) > 40:
-        try:
-            summary_prompt = (
-                f"المادة أو المجلد: {folder_name}\n"
-                f"عنوان الشيت أو الملف: {item_title}\n\n"
-                f"النص المستخرج من الشيت:\n{raw_combined[:6000]}\n\n"
-                "المطلوب: اكتب مقالة تعليمية ونبذة شاملة ومرتبة للطالب الجامعي باللغة العربية الواضحة مع إبقاء المصطلحات العلمية والإنجليزية المهمة بين قوسين (English Term) حتى لو كان الشيت بالإنجليزية (وبدون رموز Markdown مثل ** أو #)، بحيث تتضمن:\n"
-                "1. نبذة عامة عن المادة والشيت: عمّ تتحدث هذه المادة وهذا الشيت بالضبط؟\n"
-                "2. المحاور والمواضيع الرئيسية التي يغطيها الشيت.\n"
-                "3. شرح مبسط بالعربية لأهم المفاهيم والتعريفات والقوانين أو الأسئلة الواردة في الشيت مع ذكر المصطلح الإنجليزي المقابل لكل مفهوم."
-            )
-            ai_summary = await call_gemini(
-                summary_prompt,
-                system_prompt="أنت أستاذ جامعي ومساعد أكاديمي في منصة نافذة. اشرح ولخّص الشيت في مقالة تعليمية وافية باللغة العربية السلسة مع كتابة المصطلحات العلمية الإنجليزية المهمة بين قوسين، وبدون رموز Markdown.",
-                max_tokens=900,
-            ) or ""
-        except Exception as sum_err:
-            logger.warning("AI summary generation for sheet failed: %s", sum_err)
+    mats = await get_all_materials()
+    folders_by_id = {f.id: f for f in mats["folders"]}
 
-    art_title = f"📘 شيت: {folder_name} / {item_title}"
-    summary_block = f"📖 نبذة ومقالة تحليلية عن المادة والشيت:\n{ai_summary.strip()}\n\n" if ai_summary.strip() else ""
-    body = (
-        f"المادة أو المجلد: {folder_name}\n"
-        f"اسم الشيت: {item_title}\n\n"
-        f"{summary_block}"
-        f"📄 المحتوى التفصيلي المستخرج من الشيت:\n{raw_combined}"
+    def _fpath(fid: int | None) -> str:
+        names = []
+        c = fid
+        d = 0
+        while c is not None and d < 10:
+            fo = folders_by_id.get(c)
+            if not fo:
+                break
+            names.append(fo.name)
+            c = fo.parent_id
+            d += 1
+        return " / ".join(reversed(names)) if names else folder_name
+
+    resolved_item = None
+    if item_id is not None:
+        resolved_item = next((it for it in mats["items"] if it.id == item_id), None)
+    if resolved_item is None:
+        resolved_item = next(
+            (it for it in mats["items"] if (it.title or "").strip() == (item_title or "").strip()),
+            None,
+        )
+    if resolved_item is None:
+        # Strict rule: ONLY index sheets that belong to the Materials tree!
+        return None
+
+    extracted = await extract_sheet_text_from_meta(bot, snap)
+    if not extracted:
+        return None
+
+    full_path = _fpath(resolved_item.folder_id)
+    title_clean = (resolved_item.title or item_title or "محتوى").strip()
+    item_links = sorted(
+        (l for l in mats["links"] if l.content_item_id == resolved_item.id),
+        key=lambda x: x.id,
     )
-    all_arts = await get_all_articles()
-    existing = next((a for a in all_arts if a.title == art_title), None)
-    if existing:
-        merged = existing.content
-        if summary_block and "📖 نبذة ومقالة تحليلية" not in merged:
-            merged = summary_block + merged
-        for p_ext in parts_extracted:
-            if p_ext[:120] not in merged:
-                merged = (merged + "\n\n" + p_ext)[:15000]
-        await update_article(existing.id, art_title, merged[:15000])
-    else:
-        await add_article(art_title, body[:15000])
-    clear_ai_context()
-    return art_title
+    sig = ",".join(f"{l.id}:{l.channel_message_id or l.link}" for l in item_links)
+
+    await upsert_sheet_index(
+        content_item_id=resolved_item.id,
+        folder_path=full_path,
+        item_title=title_clean,
+        links_signature=sig,
+        content=extracted,
+        append=True,
+    )
+    return f"{full_path} / {title_clean}"
 
 
 @router.message(AdminFilter(), F.text == "تحليل شيتات القناة للـ AI")
 async def ai_analyze_channel_sheets(message: Message) -> None:
-    status_msg = await message.answer("⏳ جاري فحص وتحليل الشيتات والملفات المربوطة من القنوات (وحذف مقالات الشيتات المحذوفة)...")
+    status_msg = await message.answer(
+        "جاري فهرسة شيتات شجرة المواد فقط إلى فهرس الشيتات الذكي (منفصل تماماً عن المقالات)..."
+    )
     try:
         mats = await get_all_materials()
         folders_by_id = {f.id: f for f in mats["folders"]}
@@ -816,63 +992,44 @@ async def ai_analyze_channel_sheets(message: Message) -> None:
                 depth += 1
             return " / ".join(reversed(names)) if names else "عام"
 
-        all_arts = await get_all_articles()
-        arts_by_title = {a.title: a for a in all_arts}
+        tree_items = list(mats["items"])
+        valid_item_ids = {it.id for it in tree_items}
+
+        # Clean orphan indices and purge old '📘 شيت:' entries from Articles
+        cleaned_legacy = await cleanup_orphan_sheet_indices(valid_item_ids)
+
+        existing_indices = {s.content_item_id: s for s in await get_all_sheet_indices()}
 
         analyzed_count = 0
-        skipped_existing = 0
-        cleaned_deleted = 0
-        failed_count = 0
-        catalog_lines: list[str] = []
-        valid_sheet_art_titles: set[str] = set()
+        up_to_date_count = 0
+        cleaned_dead_items = 0
+        total_files_read = 0
 
-        for item in list(mats["items"]):
+        for idx_item, item in enumerate(tree_items, 1):
             fpath = _get_fpath(item.folder_id)
             ititle = (item.title or "محتوى").strip()
-            item_links = [l for l in mats["links"] if l.content_item_id == item.id]
-            art_title = f"📘 شيت: {fpath} / {ititle}"
+            item_links = sorted(
+                (l for l in mats["links"] if l.content_item_id == item.id),
+                key=lambda x: x.id,
+            )
             if not item_links:
                 continue
 
-            # If already analyzed, verify that at least the first link still exists in the channel
-            if art_title in arts_by_title:
-                first_lnk = item_links[0]
-                fid_chk = None
-                mid_chk = None
-                if first_lnk.channel_username and first_lnk.channel_message_id:
-                    fid_chk = _resolve_channel_chat_id(first_lnk.channel_username)
-                    mid_chk = int(first_lnk.channel_message_id)
-                elif first_lnk.link:
-                    m_chk = LINK_REGEX.search(first_lnk.link)
-                    if m_chk:
-                        fid_chk = _resolve_channel_chat_id(m_chk.group(2), is_private_c=bool(m_chk.group(1)))
-                        mid_chk = int(m_chk.group(3))
-                if fid_chk and mid_chk:
-                    try:
-                        fwd_chk = await message.bot.forward_message(
-                            chat_id=message.chat.id,
-                            from_chat_id=fid_chk,
-                            message_id=mid_chk,
-                        )
-                        try:
-                            await fwd_chk.delete()
-                        except Exception:
-                            pass
-                    except Exception as chk_exc:
-                        err_s = str(chk_exc).lower()
-                        if any(k in err_s for k in ("message to forward not found", "message_id_invalid", "message not found")):
-                            await remove_content_item(item.id)
-                            cleaned_deleted += 1
-                            continue
-                valid_sheet_art_titles.add(art_title)
-                catalog_lines.append(f"• المادة/المجلد: {fpath} — الشيت: {ititle} [ID:{item.id}] (عدد الملفات: {len(item_links)})")
-                skipped_existing += 1
+            sig = ",".join(f"{l.id}:{l.channel_message_id or l.link}" for l in item_links)
+            ex = existing_indices.get(item.id)
+
+            # Already indexed and unchanged -> ZERO forwards, ZERO chat messages!
+            if ex and ex.links_signature == sig and ex.content:
+                if ex.folder_path != fpath or ex.item_title != ititle:
+                    await upsert_sheet_index(item.id, fpath, ititle, sig, ex.content, append=False)
+                up_to_date_count += 1
                 continue
 
-            # Analyze up to 2 links of this new sheet item
-            item_indexed = False
-            dead_links_in_item = 0
-            for lnk in item_links[:2]:
+            # Index ALL files/links in this tree item (not capped at 2!)
+            extracted_blocks: list[str] = [f"المسار في شجرة المواد: {fpath}\nاسم الشيت: {ititle}"]
+            dead_links = 0
+
+            for file_no, lnk in enumerate(item_links, 1):
                 fid = None
                 mid = None
                 if lnk.channel_username and lnk.channel_message_id:
@@ -885,76 +1042,79 @@ async def ai_analyze_channel_sheets(message: Message) -> None:
                         mid = int(m.group(3))
                 if not fid or not mid:
                     continue
+
+                meta = None
                 try:
+                    # Silent forward ONLY to snapshot file_id in 1ms, deleted immediately before PDF download
                     fwd = await message.bot.forward_message(
                         chat_id=message.chat.id,
                         from_chat_id=fid,
                         message_id=mid,
+                        disable_notification=True,
                     )
-                    res_title = await index_single_sheet_message(message.bot, fwd, fpath, ititle)
+                    meta = snapshot_sheet_message_meta(fwd)
                     try:
                         await fwd.delete()
                     except Exception:
                         pass
-                    if res_title:
-                        item_indexed = True
                 except Exception as exc:
                     err_s = str(exc).lower()
                     if any(k in err_s for k in ("message to forward not found", "message_id_invalid", "message not found")):
-                        dead_links_in_item += 1
+                        dead_links += 1
                         try:
                             await remove_content_link(lnk.id)
                         except Exception:
                             pass
-                    logger.warning("Sheet analyze forward failed (%s/%s): %s", fid, mid, exc)
-                await asyncio.sleep(0.25)
+                    logger.warning("Sheet analyze inspect failed (%s/%s): %s", fid, mid, exc)
 
-            if dead_links_in_item >= len(item_links[:2]) and not item_indexed:
+                if meta:
+                    part_txt = await extract_sheet_text_from_meta(message.bot, meta)
+                    if part_txt:
+                        extracted_blocks.append(f"--- [ملف {file_no}/{len(item_links)}] ---\n{part_txt}")
+                        total_files_read += 1
+                await asyncio.sleep(0.15)
+
+            if dead_links >= len(item_links) and len(extracted_blocks) == 1:
                 try:
                     await remove_content_item(item.id)
+                    cleaned_dead_items += 1
                 except Exception:
                     pass
-                cleaned_deleted += 1
                 continue
 
-            if item_indexed:
-                valid_sheet_art_titles.add(art_title)
-                catalog_lines.append(f"• المادة/المجلد: {fpath} — الشيت: {ititle} [ID:{item.id}] (عدد الملفات: {len(item_links)})")
-                analyzed_count += 1
-            else:
-                failed_count += 1
+            # Even if a link is non-text (e.g. video/zip), index its title/path so AI knows it exists in the tree!
+            full_sheet_content = "\n\n".join(extracted_blocks)
+            await upsert_sheet_index(
+                content_item_id=item.id,
+                folder_path=fpath,
+                item_title=ititle,
+                links_signature=sig,
+                content=full_sheet_content,
+                append=False,
+            )
+            analyzed_count += 1
 
-        # Clean up any orphan "📘 شيت: ..." articles whose sheet item was deleted
-        all_arts_after = await get_all_articles()
-        for a_obj in all_arts_after:
-            if (a_obj.title or "").startswith("📘 شيت:") and a_obj.title not in valid_sheet_art_titles:
-                await delete_article(a_obj.id)
-                cleaned_deleted += 1
+            if analyzed_count % 5 == 0:
+                try:
+                    await status_msg.edit_text(
+                        f"جاري فهرسة شيتات الشجرة... ({idx_item}/{len(tree_items)})\n"
+                        f"تمت فهرسة: {analyzed_count} شيت ({total_files_read} ملف)"
+                    )
+                except Exception:
+                    pass
 
-        # Also save/update a master catalog article of all sheets so AI always knows every sheet by course
-        cat_title = "📚 الفهرس الشامل لشيتات وملفات المواد في القنوات"
-        all_arts_now = await get_all_articles()
-        ex_cat = next((a for a in all_arts_now if a.title == cat_title), None)
-        if catalog_lines:
-            cat_body = "قائمة بجميع الشيتات والملفات المتوفرة حالياً في البوت حسب المادة والمجلد:\n\n" + "\n".join(catalog_lines)
-            if ex_cat:
-                await update_article(ex_cat.id, cat_title, cat_body[:15000])
-            else:
-                await add_article(cat_title, cat_body[:15000])
-        elif ex_cat:
-            await delete_article(ex_cat.id)
-
+        total_indexed = len(await get_all_sheet_indices())
         await status_msg.edit_text(
-            f"✅ اكتمل تحليل ومزامنة شيتات القناة مع المقالات بنجاح!\n\n"
-            f"📘 شيتات جديدة تم تحليلها وحفظ مقالتها: {analyzed_count}\n"
-            f"✔️ شيتات ومقالات نشطة ومحللة مسبقاً: {skipped_existing}\n"
-            f"🗑 شيتات/مقالات محذوفة من القناة تم تنظيفها: {cleaned_deleted}\n"
-            f"📚 إجمالي الشيتات الفعالة في الفهرس: {len(catalog_lines)}",
+            f"اكتملت فهرسة شيتات شجرة المواد بنجاح (في فهرس مستقل عن المقالات):\n\n"
+            f"- شيتات جديدة/محدثة تمت قراءتها بالكامل: {analyzed_count} (بإجمالي {total_files_read} ملف)\n"
+            f"- شيتات مفهرسة مسبقاً (تم تخطيها بدون إعادة تحويل): {up_to_date_count}\n"
+            f"- مقالات شيتات قديمة أو محذوفة تم تنظيفها: {cleaned_legacy + cleaned_dead_items}\n"
+            f"- إجمالي الشيتات الجاهزة حالياً في ذاكرة الـ AI: {total_indexed}",
             parse_mode=None,
         )
     except Exception as e:
         logger.exception("ai_analyze_channel_sheets error")
-        await status_msg.edit_text(f"⚠️ حدث خطأ أثناء التحليل: {str(e)[:200]}", parse_mode=None)
+        await status_msg.edit_text(f"حدث خطأ أثناء التحليل: {str(e)[:200]}", parse_mode=None)
 
 
 @router.message(AdminFilter(), F.text == "رجوع")
@@ -1219,25 +1379,6 @@ def _strip_cot(answer: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]{2,}", " ", text)).strip()
 
 
-async def _lazy_index_sheet_bg(bot, fid_c, mid_c: int, fp_chk: str, it_title_chk: str) -> None:
-    """Index a single matching channel sheet in the background without blocking the user's AI reply."""
-    if not settings.admin_ids:
-        return
-    try:
-        fwd_c = await bot.forward_message(
-            chat_id=settings.admin_ids[0],
-            from_chat_id=fid_c,
-            message_id=mid_c,
-        )
-        await index_single_sheet_message(bot, fwd_c, fp_chk, it_title_chk)
-        try:
-            await fwd_c.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        logger.debug("Background sheet indexing skipped: %s", e)
-
-
 async def _ai_user_question(message: Message, state: FSMContext) -> None:
     q = (message.text or message.caption or "").strip()
     if not q:
@@ -1277,79 +1418,19 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
 
     # Build static context and prioritize items relevant to the student's question
     try:
-        # On-demand auto-indexing: if the student asks about a course whose sheets haven't been analyzed into Articles yet,
-        # automatically analyze up to 2 sheets of that course right now so the AI knows what the course talks about!
-        if settings.admin_ids:
-            try:
-                mats_check = await get_all_materials()
-                arts_check = await get_all_articles()
-                existing_art_titles = {a.title for a in arts_check}
-                folders_map = {f.id: f for f in mats_check["folders"]}
-                q_norm_check = _normalize_ar(q + " " + " ".join((t.get("user") or "") for t in history[-2:]))
-
-                def _fpath_for_check(fid: int | None) -> str:
-                    ns = []
-                    c = fid
-                    d = 0
-                    while c is not None and d < 10:
-                        fo = folders_map.get(c)
-                        if not fo:
-                            break
-                        ns.append(fo.name)
-                        c = fo.parent_id
-                        d += 1
-                    return " / ".join(reversed(ns)) if ns else "عام"
-
-                lazy_indexed = 0
-                for it_chk in mats_check["items"]:
-                    if lazy_indexed >= 2:
-                        break
-                    fp_chk = _fpath_for_check(it_chk.folder_id)
-                    it_title_chk = (it_chk.title or "محتوى").strip()
-                    art_t_chk = f"📘 شيت: {fp_chk} / {it_title_chk}"
-                    if art_t_chk in existing_art_titles:
-                        continue
-                    fp_words = [w for w in re.findall(r"[\w\u0600-\u06FF]{3,}", _normalize_ar(fp_chk + " " + it_title_chk))]
-                    if fp_words and any(w in q_norm_check for w in fp_words):
-                        it_lnks = [l for l in mats_check["links"] if l.content_item_id == it_chk.id]
-                        for lnk_chk in it_lnks[:1]:
-                            fid_c = None
-                            mid_c = None
-                            if lnk_chk.channel_username and lnk_chk.channel_message_id:
-                                fid_c = _resolve_channel_chat_id(lnk_chk.channel_username)
-                                mid_c = int(lnk_chk.channel_message_id)
-                            elif lnk_chk.link:
-                                m_c = LINK_REGEX.search(lnk_chk.link)
-                                if m_c:
-                                    fid_c = _resolve_channel_chat_id(m_c.group(2), is_private_c=bool(m_c.group(1)))
-                                    mid_c = int(m_c.group(3))
-                            if fid_c and mid_c:
-                                try:
-                                    asyncio.create_task(
-                                        _lazy_index_sheet_bg(message.bot, fid_c, mid_c, fp_chk, it_title_chk)
-                                    )
-                                    lazy_indexed += 1
-                                except Exception:
-                                    pass
-            except Exception as lazy_err:
-                logger.warning("Lazy course sheet indexing skipped: %s", lazy_err)
-
         raw_ctx = await get_static_context()
-        ctx = _select_relevant_context(q, history, raw_ctx, max_articles_chars=32000)
-        qa_context = ctx["qa"]
-        materials_context = ctx["materials"]
-        articles_context = ctx["articles"]
-        pdf_context = ctx["pdf"]
-        prereqs_context = ctx["prereqs"]
-        aliases_context = ctx["aliases"]
+        ctx = _select_relevant_context(q, history, raw_ctx, max_articles_chars=20000)
     except Exception as e:
         logger.error("AI: get_static_context failed: %s", e)
-        qa_context = "لا توجد أسئلة مضافة بعد."
-        materials_context = "لا توجد مواد بعد."
-        articles_context = "لا توجد مقالات مضافة بعد."
-        pdf_context = ""
-        prereqs_context = "لا توجد متطلبات دراسية محفوظة."
-        aliases_context = ""
+        ctx = {
+            "qa": "لا توجد أسئلة مضافة بعد.",
+            "materials": "لا توجد مواد بعد.",
+            "articles": "لا توجد مقالات مضافة بعد.",
+            "sheets": "لم يتم تحليل شيتات الشجرة بعد.",
+            "pdf": "",
+            "prereqs": "لا توجد متطلبات دراسية محفوظة.",
+            "aliases": "",
+        }
 
     def _compose_system_prompt(c: dict, hist_turns: int = 8) -> str:
         h_lines = []
@@ -1363,10 +1444,11 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
             "شخصيتك: سلس جداً، ودود، قريب من الطالب، تفهم جميع اللهجات العربية (وخاصة اللهجة الليبية الدارجة ومصطلحات الطلبة مثل: قداش، امتى، شن يفتح، شن يحتاج، سيمستر، تنزيل، تصفية، شيتات، نصفي، فاينل، وأسماء المواد المكتوبة بالعربي أو الإنجليزي مثل كالكولس، سي بلس، ديسكريت، فيزيا) وترد بأسلوب واضح، مرتب، ومريح، وفي نفس الوقت أنت على قدر عالٍ من المسؤولية والأمانة العلمية.\n\n"
             "📂 البيانات الرسمية المعتمدة في «نَافِذَة»:\n"
             f"{c['aliases']}\n"
-            f"📰 أولاً: المقالات والمنشورات الرسمية وتحليل الشيتات:\n{c['articles']}\n\n"
-            f"📚 ثانياً: الأسئلة الشائعة:\n{c['qa']}\n\n"
-            f"📁 ثالثاً: شجرة المواد الدراسية والشيتات:\n{c['materials']}\n\n"
-            f"🔗 رابعاً: شجرة المتطلبات الدراسية:\n{c['prereqs']}\n\n"
+            f"📘 أولاً: فهرس ومحتوى الشيتات الدراسية (مربوط بشجرة المواد):\n{c.get('sheets', '')}\n\n"
+            f"📰 ثانياً: المقالات والمنشورات الإدارية الرسمية:\n{c['articles']}\n\n"
+            f"📚 ثالثاً: الأسئلة الشائعة:\n{c['qa']}\n\n"
+            f"📁 رابعاً: شجرة المواد الدراسية والشيتات:\n{c['materials']}\n\n"
+            f"🔗 خامساً: شجرة المتطلبات الدراسية:\n{c['prereqs']}\n\n"
             f"{c['pdf']}\n"
             f"{h_note}\n"
             "🚫 قواعد المسؤولية والانضباط الصارمة (إلزامية 100%):\n"

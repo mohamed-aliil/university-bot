@@ -17,6 +17,7 @@ _context_ts: float = 0.0
 _ADMIN_CONTEXT_CACHES = (
     "get_all_qa",
     "get_all_articles",
+    "get_all_sheet_indices",
     "get_all_prerequisites",
     "get_all_aliases",
     "get_all_materials",
