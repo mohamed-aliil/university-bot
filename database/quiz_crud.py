@@ -12,6 +12,37 @@ QUIZ_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".quiz_inactive"
 
 DEFAULT_BRANDING_TEXT = "#نافذة"
 
+# In-memory cache of all quiz_* settings so settings menus open instantly (0 DB round-trips)
+_SETTINGS_CACHE: dict[str, str] = {}
+_SETTINGS_LOADED: bool = False
+
+
+async def _ensure_settings_loaded() -> None:
+    global _SETTINGS_LOADED
+    if _SETTINGS_LOADED:
+        return
+    try:
+        from .models import BotSetting
+        async with async_session() as session:
+            result = await session.execute(
+                select(BotSetting).where(BotSetting.key.like("quiz_%"))
+            )
+            for row in result.scalars().all():
+                _SETTINGS_CACHE[row.key] = row.value
+        _SETTINGS_LOADED = True
+    except Exception:
+        pass
+
+
+async def _get_qsetting(key: str) -> str | None:
+    await _ensure_settings_loaded()
+    return _SETTINGS_CACHE.get(key)
+
+
+async def _set_qsetting(key: str, value: str) -> None:
+    _SETTINGS_CACHE[key] = value
+    await set_bot_setting(key, value)
+
 
 # ─── Sync helpers for fast keyboard rendering ───
 
@@ -39,52 +70,52 @@ def set_quiz_active_local(active: bool) -> None:
         QUIZ_ACTIVE_FILE.touch()
 
 
-# ─── Persisted Quiz Settings (DB + local sync) ───
+# ─── Persisted Quiz Settings (DB + fast memory cache) ───
 
 async def sync_quiz_settings_from_db() -> None:
-    """Sync quiz active/hidden flags from DB on startup (survives Render redeploys)."""
-    active_val = await get_bot_setting("quiz_active")
+    """Load all quiz_* settings in a single SQL query on startup."""
+    global _SETTINGS_LOADED
+    _SETTINGS_LOADED = False
+    _SETTINGS_CACHE.clear()
+    await _ensure_settings_loaded()
+    active_val = _SETTINGS_CACHE.get("quiz_active")
     if active_val is not None:
         set_quiz_active_local(active_val != "0")
-    hidden_val = await get_bot_setting("quiz_hidden")
+    hidden_val = _SETTINGS_CACHE.get("quiz_hidden")
     if hidden_val is not None:
         set_quiz_hidden_local(hidden_val == "1")
 
 
 async def set_quiz_active(active: bool) -> None:
     set_quiz_active_local(active)
-    await set_bot_setting("quiz_active", "1" if active else "0")
+    await _set_qsetting("quiz_active", "1" if active else "0")
 
 
 async def set_quiz_hidden(hidden: bool) -> None:
     set_quiz_hidden_local(hidden)
-    await set_bot_setting("quiz_hidden", "1" if hidden else "0")
+    await _set_qsetting("quiz_hidden", "1" if hidden else "0")
 
 
 async def get_quiz_protect_content() -> bool:
-    val = await get_bot_setting("quiz_protect_content")
-    if val is None:
-        return True  # Protected by default to prevent stealing/forwarding
-    return val == "1"
+    val = await _get_qsetting("quiz_protect_content")
+    return True if val is None else (val == "1")
 
 
 async def set_quiz_protect_content(enabled: bool) -> None:
-    await set_bot_setting("quiz_protect_content", "1" if enabled else "0")
+    await _set_qsetting("quiz_protect_content", "1" if enabled else "0")
 
 
 async def get_quiz_branding_enabled() -> bool:
-    val = await get_bot_setting("quiz_branding_enabled")
-    if val is None:
-        return True  # Branding enabled by default
-    return val == "1"
+    val = await _get_qsetting("quiz_branding_enabled")
+    return True if val is None else (val == "1")
 
 
 async def set_quiz_branding_enabled(enabled: bool) -> None:
-    await set_bot_setting("quiz_branding_enabled", "1" if enabled else "0")
+    await _set_qsetting("quiz_branding_enabled", "1" if enabled else "0")
 
 
 async def get_quiz_branding_text(bot_username: str | None = None) -> str:
-    val = await get_bot_setting("quiz_branding_text")
+    val = await _get_qsetting("quiz_branding_text")
     if val and val.strip():
         return val.strip()
     if bot_username:
@@ -94,12 +125,12 @@ async def get_quiz_branding_text(bot_username: str | None = None) -> str:
 
 
 async def set_quiz_branding_text(text: str) -> None:
-    await set_bot_setting("quiz_branding_text", text.strip())
+    await _set_qsetting("quiz_branding_text", text.strip())
 
 
 async def get_quiz_default_timer() -> int:
     """Default open_period in seconds (0 = no timer)."""
-    val = await get_bot_setting("quiz_default_timer")
+    val = await _get_qsetting("quiz_default_timer")
     try:
         return int(val) if val is not None else 0
     except ValueError:
@@ -107,50 +138,50 @@ async def get_quiz_default_timer() -> int:
 
 
 async def set_quiz_default_timer(seconds: int) -> None:
-    await set_bot_setting("quiz_default_timer", str(max(0, seconds)))
+    await _set_qsetting("quiz_default_timer", str(max(0, seconds)))
 
 
 async def get_quiz_delivery_mode() -> str:
     """'sequential' (one-by-one with score) or 'batch' (all questions at once)."""
-    val = await get_bot_setting("quiz_delivery_mode")
+    val = await _get_qsetting("quiz_delivery_mode")
     return val if val in ("sequential", "batch") else "sequential"
 
 
 async def set_quiz_delivery_mode(mode: str) -> None:
-    await set_bot_setting("quiz_delivery_mode", mode if mode in ("sequential", "batch") else "sequential")
+    await _set_qsetting("quiz_delivery_mode", mode if mode in ("sequential", "batch") else "sequential")
 
 
 async def get_quiz_branding_place() -> str:
     """'question', 'explanation', or 'both'."""
-    val = await get_bot_setting("quiz_branding_place")
+    val = await _get_qsetting("quiz_branding_place")
     return val if val in ("question", "explanation", "both") else "question"
 
 
 async def set_quiz_branding_place(place: str) -> None:
-    await set_bot_setting("quiz_branding_place", place if place in ("question", "explanation", "both") else "question")
+    await _set_qsetting("quiz_branding_place", place if place in ("question", "explanation", "both") else "question")
 
 
 async def get_quiz_default_shuffle() -> bool:
-    val = await get_bot_setting("quiz_default_shuffle")
+    val = await _get_qsetting("quiz_default_shuffle")
     return val == "1"
 
 
 async def set_quiz_default_shuffle(enabled: bool) -> None:
-    await set_bot_setting("quiz_default_shuffle", "1" if enabled else "0")
+    await _set_qsetting("quiz_default_shuffle", "1" if enabled else "0")
 
 
 async def get_quiz_allow_student_config() -> bool:
-    val = await get_bot_setting("quiz_allow_student_config")
+    val = await _get_qsetting("quiz_allow_student_config")
     return True if val is None else (val == "1")
 
 
 async def set_quiz_allow_student_config(allowed: bool) -> None:
-    await set_bot_setting("quiz_allow_student_config", "1" if allowed else "0")
+    await _set_qsetting("quiz_allow_student_config", "1" if allowed else "0")
 
 
 async def get_quiz_max_questions() -> int:
     """0 = all questions; otherwise cap per attempt."""
-    val = await get_bot_setting("quiz_max_questions")
+    val = await _get_qsetting("quiz_max_questions")
     try:
         return max(0, int(val)) if val is not None else 0
     except ValueError:
@@ -158,7 +189,7 @@ async def get_quiz_max_questions() -> int:
 
 
 async def set_quiz_max_questions(count: int) -> None:
-    await set_bot_setting("quiz_max_questions", str(max(0, count)))
+    await _set_qsetting("quiz_max_questions", str(max(0, count)))
 
 
 # ─── Folders CRUD ───

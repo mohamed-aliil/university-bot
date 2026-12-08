@@ -81,8 +81,7 @@ def build_kb(folders: list, items: list) -> ReplyKeyboardMarkup:
     if row:
         kb.append(row)
     kb.append([KeyboardButton(text="إضافة مجلد"), KeyboardButton(text="إضافة محتوى")])
-    kb.append([KeyboardButton(text="تحويل شيتات"), KeyboardButton(text="حذف")])
-    kb.append([KeyboardButton(text="رجوع")])
+    kb.append([KeyboardButton(text="حذف"), KeyboardButton(text="رجوع")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
@@ -180,13 +179,45 @@ async def add_item_prompt(message: Message, state: FSMContext) -> None:
     if not fid:
         await message.answer("❌ ادخل مجلد أولاً.")
         return
+    old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
+    if old and old.get("task") and not old["task"].done():
+        old["task"].cancel()
     await state.set_state(MState.add_item_title)
-    await message.answer("✏️ أرسل اسم المحتوى:")
+    await message.answer(
+        "أرسل اسم المحتوى الجديد، أو حوّل (Forward) الشيتات/الملفات من أي قناة خاصة أو عامة هنا دفعة واحدة وسيتم حفظها بالترتيب تلقائياً (أو اضغط رجوع):",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(MState.add_item_title, AdminFilter(), F.text.in_(["رجوع", "🔙 رجوع"]))
+async def add_item_cancel(message: Message, state: FSMContext) -> None:
+    old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
+    if old and old.get("task") and not old["task"].done():
+        old["task"].cancel()
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(MState.browsing)
+    await render_admin(message, fid)
 
 
 @router.message(MState.add_item_title, AdminFilter())
 async def add_item_title_save(message: Message, state: FSMContext) -> None:
-    title = message.text.strip()
+    fo = getattr(message, "forward_origin", None)
+    is_forwarded_or_media = bool(
+        fo is not None
+        or getattr(message, "forward_from_chat", None)
+        or message.document
+        or message.photo
+        or message.video
+        or message.audio
+        or message.voice
+        or message.animation
+        or message.poll
+    )
+    if is_forwarded_or_media:
+        await bulk_forward_receive(message, state)
+        return
+
+    title = (message.text or "").strip()
     if not title:
         await message.answer("❌ الاسم فارغ.")
         return
