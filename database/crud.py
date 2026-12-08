@@ -533,7 +533,9 @@ async def save_message(
         session.add(msg)
         await session.commit()
         await session.refresh(msg)
-        return msg
+    invalidate_cache("get_unread_count")
+    invalidate_cache("get_stats")
+    return msg
 
 
 async def save_or_replace_user_message(
@@ -613,9 +615,6 @@ def get_rank_permissions(rank: str) -> dict:
 async def set_admin(user_id: int, is_admin: bool = True, rank: str = "moderator") -> bool:
     kwargs = {"is_admin": is_admin}
     if is_admin:
-        user = await get_user(user_id)
-        if user is None:
-            return False
         kwargs["rank"] = rank
         perms = get_rank_permissions(rank)
         kwargs.update(perms)
@@ -627,6 +626,7 @@ async def set_admin(user_id: int, is_admin: bool = True, rank: str = "moderator"
         kwargs["can_view_logs"] = False
         kwargs["can_control_bot"] = False
     user = await update_user(user_id, **kwargs)
+    invalidate_cache("get_stats")
     return user is not None
 
 
@@ -688,21 +688,39 @@ async def _get_all_autoreplies_cached() -> list[AutoReply]:
         return list(result.scalars().all())
 
 
+@ttl_cache("get_unread_count", ttl=10.0)
+async def get_unread_count() -> int:
+    async with async_session() as session:
+        cnt = (
+            await session.execute(
+                select(func.count(Message.id)).where(
+                    Message.is_read == False,
+                    Message.message_type != "materials_action",
+                )
+            )
+        ).scalar()
+        return cnt or 0
+
+
+@ttl_cache("get_stats", ttl=15.0)
 async def get_stats() -> dict:
     async with async_session() as session:
-        users_count = (await session.execute(select(func.count(User.id)))).scalar()
-        banned_count = (await session.execute(select(func.count(User.id)).where(User.is_banned == True))).scalar()
-        msgs_count = (await session.execute(select(func.count(Message.id)).where(Message.message_type != "materials_action"))).scalar()
-        unread_count = (await session.execute(select(func.count(Message.id)).where(Message.is_read == False, Message.message_type != "materials_action"))).scalar()
-        admins_count = (await session.execute(select(func.count(User.id)).where(User.is_admin == True))).scalar()
-        replies_count = (await session.execute(select(func.count(AutoReply.id)))).scalar()
+        stmt = select(
+            select(func.count(User.id)).scalar_subquery(),
+            select(func.count(User.id)).where(User.is_banned == True).scalar_subquery(),
+            select(func.count(Message.id)).where(Message.message_type != "materials_action").scalar_subquery(),
+            select(func.count(Message.id)).where(Message.is_read == False, Message.message_type != "materials_action").scalar_subquery(),
+            select(func.count(User.id)).where(User.is_admin == True).scalar_subquery(),
+            select(func.count(AutoReply.id)).scalar_subquery(),
+        )
+        row = (await session.execute(stmt)).one()
         return {
-            "users": users_count or 0,
-            "banned": banned_count or 0,
-            "messages": msgs_count or 0,
-            "unread": unread_count or 0,
-            "admins": admins_count or 0,
-            "replies": replies_count or 0,
+            "users": row[0] or 0,
+            "banned": row[1] or 0,
+            "messages": row[2] or 0,
+            "unread": row[3] or 0,
+            "admins": row[4] or 0,
+            "replies": row[5] or 0,
         }
 
 
@@ -727,6 +745,8 @@ async def mark_message_read(message_id: int) -> None:
         if msg:
             msg.is_read = True
             await session.commit()
+    invalidate_cache("get_unread_count")
+    invalidate_cache("get_stats")
 
 
 async def mark_user_messages_read(user_id: int) -> None:
@@ -738,6 +758,8 @@ async def mark_user_messages_read(user_id: int) -> None:
             .values(is_read=True)
         )
         await session.commit()
+    invalidate_cache("get_unread_count")
+    invalidate_cache("get_stats")
 
 
 async def get_user_messages(user_id: int) -> list[Message]:

@@ -4,8 +4,8 @@ from aiogram import Router, F
 from aiogram.types import Message
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
-from keyboards.reply import main_keyboard, moderator_keyboard, super_admin_keyboard, admin_panel_keyboard
-from database.crud import get_or_create_user, is_admin_user, get_admin_permissions, get_stats
+from keyboards.reply import main_keyboard, moderator_keyboard, admin_keyboard, super_admin_keyboard, admin_panel_keyboard
+from database.crud import get_or_create_user, is_admin_user, get_admin_permissions, get_unread_count
 from filters.admin import AdminFilter, UserModeAdminFilter, is_in_user_mode, set_user_mode
 from config import settings
 
@@ -14,18 +14,18 @@ router = Router()
 
 
 async def _admin_kb(user_id: int = 0):
-    stats = await get_stats()
+    unread = await get_unread_count()
     if user_id in settings.admin_ids:
-        return super_admin_keyboard(unread_count=stats["unread"])
+        return super_admin_keyboard(unread_count=unread)
     if user_id:
         perms = await get_admin_permissions(user_id)
         if perms:
             rank = perms.get("rank", "moderator")
             if rank == "super_admin":
-                return super_admin_keyboard(unread_count=stats["unread"])
+                return super_admin_keyboard(unread_count=unread)
             if rank == "admin":
-                return super_admin_keyboard(unread_count=stats["unread"], show_admins=False)
-            return moderator_keyboard(unread_count=stats["unread"])
+                return admin_keyboard(unread_count=unread)
+            return moderator_keyboard(unread_count=unread)
     return main_keyboard(user_id)
 
 

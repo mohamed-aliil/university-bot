@@ -29,19 +29,20 @@ router = Router()
 
 
 async def admin_main_keyboard(user_id: int = 0) -> ReplyKeyboardMarkup:
-    stats = await get_stats()
+    from database.crud import get_unread_count
+    unread = await get_unread_count()
     if user_id in settings.admin_ids:
-        return super_admin_keyboard(unread_count=stats["unread"])
+        return super_admin_keyboard(unread_count=unread)
     if user_id:
         perms = await get_admin_permissions(user_id)
         if perms:
             rank = perms.get("rank", "moderator")
             if rank == "super_admin":
-                return super_admin_keyboard(unread_count=stats["unread"])
+                return super_admin_keyboard(unread_count=unread)
             if rank == "admin":
-                return admin_keyboard(unread_count=stats["unread"])
-            return moderator_keyboard(unread_count=stats["unread"])
-    return main_keyboard()
+                return admin_keyboard(unread_count=unread)
+            return moderator_keyboard(unread_count=unread)
+    return main_keyboard(user_id)
 
 
 class AddAdminState(StatesGroup):
@@ -631,30 +632,33 @@ async def select_rank(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("❌ انتهت الجلسة. أعد المحاولة.", show_alert=True)
         await state.clear()
         return
+
+    await callback.answer()
     target_name = data.get("target_name", str(target_id))
+
+    existing_user = await get_user(target_id)
+    is_edit = bool(existing_user and existing_user.is_admin)
 
     rank_names = {"super_admin": "🚀 سوبر", "admin": "👑 مشرف", "moderator": "🔰 مراقب"}
     await set_admin(target_id, True, rank=rank)
 
-    user = await get_user(target_id)
-    is_edit = user and user.is_admin
-
     action_type = "edit_admin" if is_edit else "add_admin"
     action_details = f"تعديل صلاحيات {target_name} إلى {rank_names.get(rank, rank)}" if is_edit else f"إضافة {target_name} كـ {rank_names.get(rank, rank)}"
-    await save_admin_action(
-        admin_id=callback.from_user.id,
-        admin_name=callback.from_user.full_name or "مشرف",
-        action_type=action_type,
-        details=action_details,
-        target_id=target_id,
-        target_name=target_name,
+    asyncio.create_task(
+        save_admin_action(
+            admin_id=callback.from_user.id,
+            admin_name=callback.from_user.full_name or "مشرف",
+            action_type=action_type,
+            details=action_details,
+            target_id=target_id,
+            target_name=target_name,
+        )
     )
 
     safe_tname = html_mod.escape(str(target_name))
     msg = f"✅ تم تحديث صلاحيات {safe_tname} إلى {rank_names.get(rank, rank)}!" if is_edit else f"✅ تمت إضافة {safe_tname} كـ {rank_names.get(rank, rank)} بنجاح!"
-    await callback.message.answer(msg, reply_markup=await admin_main_keyboard(callback.from_user.id))
     await state.clear()
-    await callback.answer()
+    await callback.message.answer(msg, reply_markup=await admin_main_keyboard(callback.from_user.id))
 
 
 
