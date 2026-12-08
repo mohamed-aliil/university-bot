@@ -137,6 +137,7 @@ class QuizSettingsState(StatesGroup):
     exam_menu = State()
     editing_branding = State()
     editing_max_q = State()
+    editing_timer = State()
 
 
 class QuizAdminState(StatesGroup):
@@ -451,13 +452,44 @@ async def quiz_settings_cycle_branding_place(message: Message) -> None:
 
 
 @router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("المؤقت الافتراضي:"))
-async def quiz_settings_cycle_timer(message: Message) -> None:
+async def quiz_settings_edit_timer_prompt(message: Message, state: FSMContext) -> None:
     cur = await get_quiz_default_timer()
-    idx = _TIMER_CYCLE.index(cur) if cur in _TIMER_CYCLE else 0
-    await set_quiz_default_timer(_TIMER_CYCLE[(idx + 1) % len(_TIMER_CYCLE)])
-    _USER_PREFS.clear()
+    await state.set_state(QuizSettingsState.editing_timer)
+    kb = ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="بدون وقت")], [KeyboardButton(text="رجوع")]],
+        resize_keyboard=True,
+    )
+    await message.answer(
+        f"أرسل مدة المؤقت لكل سؤال بالثواني (أي رقم بين 5 و 600، مثل 20 أو 45 أو 120)، أو اضغط <b>بدون وقت</b>.\n\n"
+        f"الحالي: <b>{_fmt_timer(cur)}</b>",
+        reply_markup=kb,
+    )
+
+
+@router.message(QuizSettingsState.editing_timer, AdminFilter(), F.text.in_(_BACK_TEXTS))
+async def quiz_settings_edit_timer_cancel(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.exam_menu)
     await message.answer(
         await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_exam_kb(),
+    )
+
+
+@router.message(QuizSettingsState.editing_timer, AdminFilter())
+async def quiz_settings_edit_timer_save(message: Message, state: FSMContext) -> None:
+    txt = (message.text or "").strip()
+    if txt in ("بدون وقت", "0"):
+        val = 0
+    elif txt.isdigit() and 5 <= int(txt) <= 600:
+        val = int(txt)
+    else:
+        await message.answer("أرسل رقماً بين 5 و 600 ثانية (حد تليجرام الرسمي)، أو اضغط «بدون وقت»، أو «رجوع».")
+        return
+    await set_quiz_default_timer(val)
+    _USER_PREFS.clear()
+    await state.set_state(QuizSettingsState.exam_menu)
+    await message.answer(
+        f"تم ضبط المؤقت الافتراضي على: <b>{_fmt_timer(val)}</b>\n\n" + await _settings_status_text(message.bot),
         reply_markup=await build_quiz_exam_kb(),
     )
 
