@@ -11,6 +11,119 @@ TG_MIN_OPTIONS = 2
 TG_MAX_OPTIONS = 10
 
 
+_CODE_MARKER = "\n\n__QUIZ_CODE_JSON__:"
+
+_FENCE_IN_Q_RE = re.compile(r"```([a-zA-Z0-9_+#.-]*)\s*\n(.*?)```", re.DOTALL)
+
+_LANG_DISPLAY = {
+    "c": "C",
+    "cpp": "C++",
+    "c++": "C++",
+    "cxx": "C++",
+    "py": "Python",
+    "python": "Python",
+    "java": "Java",
+    "js": "JavaScript",
+    "javascript": "JavaScript",
+    "ts": "TypeScript",
+    "typescript": "TypeScript",
+    "cs": "C#",
+    "csharp": "C#",
+    "sql": "SQL",
+    "html": "HTML",
+    "css": "CSS",
+    "php": "PHP",
+    "bash": "Bash",
+    "sh": "Shell",
+    "asm": "Assembly",
+    "assembly": "Assembly",
+    "go": "Go",
+    "rust": "Rust",
+    "dart": "Dart",
+    "kotlin": "Kotlin",
+    "swift": "Swift",
+    "json": "JSON",
+}
+
+_LANG_CLASS = {
+    "c++": "cpp",
+    "cxx": "cpp",
+    "py": "python",
+    "js": "javascript",
+    "ts": "typescript",
+    "c#": "csharp",
+    "cs": "csharp",
+    "sh": "bash",
+    "assembly": "asm",
+}
+
+
+def detect_code_language(code: str, hint: str | None = None) -> tuple[str, str]:
+    """Return (telegram_lang_class, display_name) from hint or automatic heuristics."""
+    raw = (hint or "").strip().lower()
+    if raw:
+        cls = _LANG_CLASS.get(raw, re.sub(r"[^a-z0-9_+-]", "", raw) or "text")
+        disp = _LANG_DISPLAY.get(raw) or _LANG_DISPLAY.get(cls) or raw.upper()
+        return cls, disp
+
+    c = code or ""
+    low = c.lower()
+    if "#include" in c and ("iostream" in c or "std::" in c or "cout" in c or "cin" in c):
+        return "cpp", "C++"
+    if "#include" in c or "printf(" in c or "scanf(" in c:
+        return "c", "C"
+    if "public static void main" in c or "system.out.print" in low:
+        return "java", "Java"
+    if "console.log(" in c or "const " in c and "=>" in c:
+        return "javascript", "JavaScript"
+    if re.search(r"^\s*(def |import |from .+ import |elif |print\()", c, re.MULTILINE):
+        return "python", "Python"
+    if re.search(r"\b(select|insert into|update .+ set|create table|drop table)\b", low):
+        return "sql", "SQL"
+    if "<html" in low or "<div" in low or "<!doctype" in low:
+        return "html", "HTML"
+    if "<?php" in low:
+        return "php", "PHP"
+    if "using system;" in low or "console.writeline" in low:
+        return "csharp", "C#"
+    if re.search(r"\b(mov|eax|ebx|jmp|cmp|push|pop)\b", low):
+        return "asm", "Assembly"
+    return "text", "Code"
+
+
+def encode_question_storage(q_text: str, code: str | None = None, lang: str | None = None) -> str:
+    """Pack optional code block & language inside question_text with zero DB schema changes."""
+    if not code or not code.strip():
+        return q_text.strip()
+    payload = json.dumps({"code": code.strip(), "lang": (lang or "").strip()}, ensure_ascii=False)
+    return f"{q_text.strip()}{_CODE_MARKER}{payload}"
+
+
+def decode_question_storage(stored_text: str) -> tuple[str, str | None, str | None]:
+    """Unpack (question_text, code, lang) from stored question_text."""
+    if not stored_text or _CODE_MARKER not in stored_text:
+        return (stored_text or "").strip(), None, None
+    q_part, meta_part = stored_text.split(_CODE_MARKER, 1)
+    try:
+        meta = json.loads(meta_part)
+        code = (meta.get("code") or "").strip() or None
+        lang = (meta.get("lang") or "").strip() or None
+        return q_part.strip(), code, lang
+    except Exception:
+        return q_part.strip(), None, None
+
+
+def format_code_block_html(code: str, lang: str | None, index: int, total: int) -> str:
+    """Build a Telegram HTML syntax-highlighted dark code block message."""
+    import html as html_mod
+    cls, disp = detect_code_language(code, lang)
+    safe_code = html_mod.escape(code[:3500])
+    return (
+        f"<b>كود السؤال [{index}/{total}] — اللغة: {html_mod.escape(disp)}</b>\n"
+        f'<pre><code class="language-{html_mod.escape(cls)}">{safe_code}</code></pre>'
+    )
+
+
 def _strip_code_fences(raw: str) -> str:
     text = (raw or "").strip()
     if text.startswith("```"):
@@ -79,6 +192,22 @@ def parse_quiz_json(raw_text: str) -> tuple[list[dict], list[str], str | None]:
                 return [], [], f"السؤال رقم {idx} في «{title}» غير صالح."
 
             q_text = str(item.get("q") or item.get("question") or item.get("text") or "").strip()
+            code_raw = item.get("code") or item.get("snippet") or ""
+            code_str = str(code_raw).strip() if code_raw else ""
+            lang_raw = item.get("lang") or item.get("language") or ""
+            lang_str = str(lang_raw).strip() if lang_raw else ""
+
+            # Also extract fenced ```lang ... ``` blocks embedded inside q_text automatically
+            if not code_str and "```" in q_text:
+                m_code = _FENCE_IN_Q_RE.search(q_text)
+                if m_code:
+                    if not lang_str:
+                        lang_str = m_code.group(1).strip()
+                    code_str = m_code.group(2).strip()
+                    q_text = _FENCE_IN_Q_RE.sub("", q_text, count=1).strip()
+                    if not q_text:
+                        q_text = "ما هو ناتج الكود أعلاه؟"
+
             if not q_text:
                 return [], [], f"السؤال رقم {idx} في «{title}» فارغ (مطلوب حقل `q` أو `question`)."
 
@@ -145,7 +274,10 @@ def parse_quiz_json(raw_text: str) -> tuple[list[dict], list[str], str | None]:
                     warnings.append(f"شرح السؤال {idx} في «{title}» تجاوز 200 حرف وتم اختصاره.")
 
             parsed_qs.append({
-                "q": q_text,
+                "q": encode_question_storage(q_text, code_str or None, lang_str or None),
+                "q_display": q_text,
+                "code": code_str or None,
+                "lang": lang_str or None,
                 "options": options,
                 "answer": ans_idx,
                 "explanation": explanation or None,
@@ -214,8 +346,11 @@ def prepare_quiz_questions(db_questions: list, shuffle: bool = False) -> list[di
         ans = int(qq.correct_option_id)
         if ans < 0 or ans >= len(opts):
             ans = 0
+        q_clean, code_str, lang_str = decode_question_storage(qq.question_text)
         items.append({
-            "q": qq.question_text,
+            "q": q_clean,
+            "code": code_str,
+            "lang": lang_str,
             "options": list(opts),
             "answer": ans,
             "explanation": qq.explanation or None,
@@ -242,22 +377,31 @@ def get_ready_prompt() -> str:
     """Return a ready-to-copy prompt for external AI models to generate Telegram Quiz Poll JSON."""
     return (
         "حول المحتوى/الشيت التالي إلى كويز جاهز للاستيراد في بوت تليجرام (Telegram Quiz Poll) بصيغة JSON فقط بدون أي كلام إضافي خارج كود JSON.\n\n"
-        "الشروط الإلزامية (لأنها قيود Telegram Poll):\n"
+        "الشروط الإلزامية:\n"
         "1. كل سؤال (q) يجب أن يكون واضحاً ومختصراً (أقل من 240 حرف).\n"
         "2. كل سؤال له 4 خيارات (options)، وطول كل خيار أقل من 95 حرف.\n"
-        "3. حقل answer هو رقم الإجابة الصحيحة ويبدأ العد من 0 (يعني 0 للخيار الأول، 1 للثاني، 2 للثالث، 3 للرابع).\n"
+        "3. حقل answer هو رقم الإجابة الصحيحة ويبدأ العد من 0 (0 للخيار الأول، 1 للثاني، 2 للثالث، 3 للرابع).\n"
         "4. حقل explanation يحتوي على تصحيح/شرح مختصر يظهر للطالب عند الإجابة (أقل من 190 حرف).\n"
-        "5. التزم بنفس اللغة الأصلية للمحتوى (عربي أو إنجليزي).\n\n"
+        "5. إذا كان السؤال يحتوي على كود برمجي (بأي لغة مثل C, C++, Python, Java, SQL, JS, HTML...)، ضع الكود في حقل code وحدد اسم اللغة في حقل lang، واترك نص السؤال في q.\n"
+        "6. التزم بنفس اللغة الأصلية للمحتوى (عربي أو إنجليزي).\n\n"
         "الصيغة المطلوبة بالضبط:\n"
         "```json\n"
         "{\n"
         '  "title": "اسم الكويز هنا",\n'
         '  "questions": [\n'
         "    {\n"
-        '      "q": "نص السؤال هنا؟",\n'
+        '      "q": "نص السؤال العادي هنا؟",\n'
         '      "options": ["الخيار الأول", "الخيار الثاني", "الخيار الثالث", "الخيار الرابع"],\n'
         '      "answer": 1,\n'
         '      "explanation": "التصحيح والشرح المختصر هنا."\n'
+        "    },\n"
+        "    {\n"
+        '      "q": "ما هو ناتج الكود أعلاه؟",\n'
+        '      "lang": "c",\n'
+        '      "code": "#include <stdio.h>\\nint main() {\\n    printf(\\"%d\\", 5 / 2);\\n    return 0;\\n}",\n'
+        '      "options": ["2.5", "2", "3", "خطأ"],\n'
+        '      "answer": 1,\n'
+        '      "explanation": "القسمة بين عددين صحيحين في C تحذف الجزء العشري."\n'
         "    }\n"
         "  ]\n"
         "}\n"

@@ -64,6 +64,7 @@ from database.quiz_crud import (
 from filters import AdminFilter
 from keyboards.reply import main_keyboard, settings_keyboard
 from services.quiz_service import (
+    format_code_block_html,
     format_poll_explanation,
     format_poll_question,
     get_ready_prompt,
@@ -729,8 +730,14 @@ async def _process_quiz_json_payload(message: Message, state: FSMContext, raw_te
         preview_lines.append(f"  … و {len(parsed_quizzes) - 5} كويزات أخرى.")
 
     first_q = parsed_quizzes[0]["questions"][0]
+    first_q_txt = first_q.get("q_display") or first_q["q"]
+    code_qs = sum(1 for qz in parsed_quizzes for qq in qz["questions"] if qq.get("code"))
+    if code_qs:
+        preview_lines.append(f"- أسئلة تحتوي على كود برمجي: <b>{code_qs}</b>")
     preview_lines.append("\n<b>عينة (السؤال الأول):</b>")
-    preview_lines.append(html_mod.escape(first_q["q"]))
+    preview_lines.append(html_mod.escape(first_q_txt))
+    if first_q.get("code"):
+        preview_lines.append(format_code_block_html(first_q["code"], first_q.get("lang"), 1, len(parsed_quizzes[0]["questions"])))
     for idx, opt in enumerate(first_q["options"]):
         mark = "[صحيح]" if idx == first_q["answer"] else "-"
         preview_lines.append(f"  {mark} {html_mod.escape(opt)}")
@@ -1158,6 +1165,14 @@ async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | in
         await bot.send_message(chat_id=chat_target, text=header, protect_content=protect)
 
         for idx, q in enumerate(questions):
+            if q.get("code"):
+                await bot.send_message(
+                    chat_id=chat_target,
+                    text=format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
+                    parse_mode="HTML",
+                    protect_content=protect,
+                )
+                await asyncio.sleep(0.2)
             await bot.send_poll(
                 chat_id=chat_target,
                 question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
@@ -1406,6 +1421,14 @@ async def _send_next_poll(bot: Bot, user_id: int) -> None:
     protect = sess["protect"]
 
     try:
+        if q.get("code"):
+            await bot.send_message(
+                chat_id=sess["chat_id"],
+                text=format_code_block_html(q["code"], q.get("lang"), idx + 1, total),
+                parse_mode="HTML",
+                protect_content=protect,
+            )
+            await asyncio.sleep(0.2)
         sent = await bot.send_poll(
             chat_id=sess["chat_id"],
             question=format_poll_question(q["q"], idx + 1, total, q_brand),
@@ -1555,6 +1578,14 @@ async def _start_quiz_session(
         )
         for idx, q in enumerate(questions):
             try:
+                if q.get("code"):
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
+                        parse_mode="HTML",
+                        protect_content=protect,
+                    )
+                    await asyncio.sleep(0.2)
                 await bot.send_poll(
                     chat_id=chat_id,
                     question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
