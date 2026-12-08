@@ -40,17 +40,14 @@ from database.quiz_crud import (
     get_quiz_folders,
     get_quiz_max_questions,
     get_quiz_protect_content,
-    get_quiz_stats,
     get_quiz_with_questions,
     get_quizzes_in_folder,
-    get_user_best_attempt,
     is_quiz_active,
     is_quiz_hidden,
     remove_quiz,
     remove_quiz_folder,
     rename_quiz,
     rename_quiz_folder,
-    save_quiz_attempt,
     set_quiz_active,
     set_quiz_allow_student_config,
     set_quiz_branding_enabled,
@@ -969,17 +966,13 @@ async def _send_admin_quiz_card(target_msg: Message, quiz_id: int, edit: bool = 
             await target_msg.answer("الكويز غير موجود.")
         return
 
-    stats = await get_quiz_stats(quiz_id)
     brand_txt = "مع توقيع/هاشتاق البوت" if quiz.use_branding else "بدون توقيع"
-    avg_line = f"{stats['avg_score']} / {len(quiz.questions)}" if stats["avg_score"] is not None else "-"
 
     text = (
         f"<b>{html_mod.escape(quiz.title)}</b>\n"
         f"{'─' * 16}\n"
         f"- عدد الأسئلة: <b>{len(quiz.questions)}</b>\n"
-        f"- التوقيع داخل السؤال: {brand_txt}\n"
-        f"- عدد المحاولات: <b>{stats['attempts']}</b>\n"
-        f"- متوسط الدرجات: <b>{avg_line}</b>"
+        f"- التوقيع داخل السؤال: {brand_txt}"
     )
     builder = InlineKeyboardBuilder()
     builder.button(text="تجربة الكويز", callback_data=f"qadm:try:{quiz.id}")
@@ -1264,9 +1257,6 @@ async def _show_student_quiz_card(target_msg: Message, quiz_id: int, user_id: in
         shuffle = await get_quiz_default_shuffle()
         timer = await get_quiz_default_timer()
 
-    best = await get_user_best_attempt(quiz_id, user_id)
-    best_line = f"\nأفضل نتيجة لك: <b>{best.score} / {best.total}</b>" if best else ""
-
     shuffle_label = "عشوائي (الأسئلة + الخيارات)" if shuffle else "بالترتيب"
     timer_label = _fmt_timer(timer)
     mode_hint = (
@@ -1279,8 +1269,7 @@ async def _show_student_quiz_card(target_msg: Message, quiz_id: int, user_id: in
     text = (
         f"<b>{html_mod.escape(quiz.title)}</b>\n"
         f"{'─' * 16}\n"
-        f"عدد الأسئلة: <b>{count_str}</b>"
-        f"{best_line}\n\n"
+        f"عدد الأسئلة: <b>{count_str}</b>\n\n"
         f"- الترتيب: <b>{shuffle_label}</b>\n"
         f"- المؤقت لكل سؤال: <b>{timer_label}</b>\n\n"
         f"{mode_hint}"
@@ -1424,11 +1413,6 @@ async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
     chat_id = sess["chat_id"]
 
     _cleanup_session(user_id)
-
-    try:
-        await save_quiz_attempt(quiz_id, user_id, score, total, duration)
-    except Exception as e:
-        logger.exception("Failed to save quiz attempt: %s", e)
 
     pct = round((score / total) * 100) if total else 0
     if pct >= 90:
