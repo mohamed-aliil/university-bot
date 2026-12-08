@@ -33,8 +33,18 @@ _WEBHOOK_SECRET = hashlib.sha256(f"nafedha-wh-{settings.BOT_TOKEN}".encode()).he
 
 async def on_startup(app: web.Application) -> None:
     bot = app["bot"]
+    dp = app["dp"]
     await init_db()
-    await bot.set_webhook(f"{BASE_URL}/webhook", secret_token=_WEBHOOK_SECRET, drop_pending_updates=True)
+    allowed = dp.resolve_used_update_types()
+    if "poll_answer" not in allowed:
+        allowed.append("poll_answer")
+    await bot.set_webhook(
+        f"{BASE_URL}/webhook",
+        secret_token=_WEBHOOK_SECRET,
+        drop_pending_updates=True,
+        allowed_updates=allowed,
+    )
+    logger.info("Webhook set with allowed_updates=%s", allowed)
     set_bot_active(True)
     set_materials_active(True)
     await sync_quiz_settings_from_db()

@@ -177,6 +177,30 @@ def format_poll_question(
     return f"{prefix}{body}{suffix}"
 
 
+def format_poll_explanation(
+    explanation: str | None,
+    branding: str | None = None,
+) -> str | None:
+    """Build a Telegram Quiz Poll explanation guaranteed to fit within 200 chars."""
+    base = (explanation or "").strip()
+    tag = (branding or "").strip()
+    if not base and not tag:
+        return None
+    if not tag:
+        res, _ = _truncate(base, TG_MAX_EXPLANATION_LEN)
+        return res
+    if not base:
+        res, _ = _truncate(tag, TG_MAX_EXPLANATION_LEN)
+        return res
+    suffix = f"\n{tag}"
+    max_body = TG_MAX_EXPLANATION_LEN - len(suffix)
+    if max_body < 20:
+        res, _ = _truncate(base, TG_MAX_EXPLANATION_LEN)
+        return res
+    body, _ = _truncate(base, max_body)
+    return f"{body}{suffix}"
+
+
 def prepare_quiz_questions(db_questions: list, shuffle: bool = False) -> list[dict]:
     """Convert ORM QuizQuestion list to runnable dicts, optionally shuffling questions & options."""
     items: list[dict] = []

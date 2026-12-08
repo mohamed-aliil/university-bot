@@ -29,11 +29,16 @@ from database.crud import (
 from database.quiz_crud import (
     add_quiz_folder,
     create_quiz_with_questions,
+    get_quiz_allow_student_config,
     get_quiz_branding_enabled,
+    get_quiz_branding_place,
     get_quiz_branding_text,
+    get_quiz_default_shuffle,
     get_quiz_default_timer,
+    get_quiz_delivery_mode,
     get_quiz_folder,
     get_quiz_folders,
+    get_quiz_max_questions,
     get_quiz_protect_content,
     get_quiz_stats,
     get_quiz_with_questions,
@@ -47,16 +52,22 @@ from database.quiz_crud import (
     rename_quiz_folder,
     save_quiz_attempt,
     set_quiz_active,
+    set_quiz_allow_student_config,
     set_quiz_branding_enabled,
+    set_quiz_branding_place,
     set_quiz_branding_text,
+    set_quiz_default_shuffle,
     set_quiz_default_timer,
+    set_quiz_delivery_mode,
     set_quiz_hidden,
+    set_quiz_max_questions,
     set_quiz_protect_content,
     toggle_quiz_branding,
 )
 from filters import AdminFilter
 from keyboards.reply import main_keyboard, settings_keyboard
 from services.quiz_service import (
+    format_poll_explanation,
     format_poll_question,
     get_ready_prompt,
     parse_quiz_json,
@@ -73,7 +84,18 @@ _USER_PREFS: dict[int, dict[str, Any]] = {}  # {user_id: {"shuffle": bool, "time
 _JSON_BUFFERS: dict[int, dict[str, Any]] = {}  # Reassemble Telegram-split long JSON pastes
 _BOT_USERNAME_CACHE: str | None = None
 
-_TIMER_CYCLE = [0, 30, 45, 60, 90]
+_TIMER_CYCLE = [0, 15, 30, 45, 60, 90]
+_MAX_Q_CYCLE = [0, 5, 10, 15, 20]
+_BRAND_PLACE_CYCLE = ["question", "explanation", "both"]
+_BRAND_PLACE_LABELS = {
+    "question": "داخل السؤال",
+    "explanation": "داخل الشرح",
+    "both": "السؤال والشرح",
+}
+
+
+def _fmt_max_q(n: int) -> str:
+    return "الكل" if not n else f"{n} سؤال"
 
 
 async def _get_bot_username(bot: Bot) -> str:
@@ -131,7 +153,14 @@ async def build_quiz_settings_kb() -> ReplyKeyboardMarkup:
     hidden = is_quiz_hidden()
     protect = await get_quiz_protect_content()
     branding = await get_quiz_branding_enabled()
+    bplace = await get_quiz_branding_place()
+    mode = await get_quiz_delivery_mode()
     timer = await get_quiz_default_timer()
+    shuffle = await get_quiz_default_shuffle()
+    student_cfg = await get_quiz_allow_student_config()
+    max_q = await get_quiz_max_questions()
+
+    mode_btn = "📨 العرض: سؤال ورا سؤال" if mode == "sequential" else "📚 العرض: دفعة واحدة"
 
     return ReplyKeyboardMarkup(
         keyboard=[
@@ -140,14 +169,25 @@ async def build_quiz_settings_kb() -> ReplyKeyboardMarkup:
                 KeyboardButton(text="👁 إظهار زر الكويزات" if hidden else "🙈 إخفاء زر الكويزات"),
             ],
             [
+                KeyboardButton(text=mode_btn),
                 KeyboardButton(text="🔒 منع التوجيه: مفعل" if protect else "🔓 منع التوجيه: معطل"),
+            ],
+            [
                 KeyboardButton(text="🏷 توقيع البوت: مفعل" if branding else "🏷 توقيع البوت: معطل"),
+                KeyboardButton(text=f"📍 مكان التوقيع: {_BRAND_PLACE_LABELS.get(bplace, bplace)}"),
             ],
             [
                 KeyboardButton(text="✏️ تعديل نص التوقيع"),
                 KeyboardButton(text=f"⏱ المؤقت الافتراضي: {_fmt_timer(timer)}"),
             ],
-            [KeyboardButton(text="🔙 رجوع")],
+            [
+                KeyboardButton(text="🔀 الخلط الافتراضي: مفعل" if shuffle else "🔀 الخلط الافتراضي: معطل"),
+                KeyboardButton(text=f"🔢 حد الأسئلة: {_fmt_max_q(max_q)}"),
+            ],
+            [
+                KeyboardButton(text="🎛 تحكم الطالب: مفعل" if student_cfg else "🔐 تحكم الطالب: مقفل"),
+                KeyboardButton(text="🔙 رجوع"),
+            ],
         ],
         resize_keyboard=True,
     )
@@ -258,18 +298,28 @@ async def _settings_status_text(bot: Bot) -> str:
     uname = await _get_bot_username(bot)
     active = "✅ يعمل" if is_quiz_active() else "⏹ متوقف"
     hidden = "🙈 مخفي عن الطلبة" if is_quiz_hidden() else "👁 ظاهر للطلبة"
+    mode = await get_quiz_delivery_mode()
+    mode_lbl = "📨 سؤال ورا سؤال (مع نتيجة)" if mode == "sequential" else "📚 كل الأسئلة دفعة واحدة"
     protect = "🔒 مفعل (لا يمكن إعادة التوجيه)" if await get_quiz_protect_content() else "🔓 معطل"
     branding_on = "✅ مفعل" if await get_quiz_branding_enabled() else "❌ معطل"
     branding_txt = await get_quiz_branding_text(uname)
+    bplace = _BRAND_PLACE_LABELS.get(await get_quiz_branding_place(), "داخل السؤال")
     timer = _fmt_timer(await get_quiz_default_timer())
+    shuffle = "✅ مفعل" if await get_quiz_default_shuffle() else "❌ معطل"
+    max_q = _fmt_max_q(await get_quiz_max_questions())
+    student_cfg = "🎛 مسموح (يختار الخلط والمؤقت)" if await get_quiz_allow_student_config() else "🔐 مقفل على إعدادات الأدمن"
     return (
-        "📝 <b>إعدادات الكويزات:</b>\n\n"
+        "📝 <b>إعدادات الكويزات (تحكم الأدمن):</b>\n\n"
         f"• الحالة: {active}\n"
         f"• زر القائمة: {hidden}\n"
+        f"• وضع العرض: <b>{mode_lbl}</b>\n"
         f"• منع إعادة التوجيه: {protect}\n"
-        f"• توقيع/هاشتاق البوت: {branding_on}\n"
+        f"• توقيع/هاشتاق البوت: {branding_on} ({bplace})\n"
         f"• نص التوقيع: <code>{html_mod.escape(branding_txt)}</code>\n"
-        f"• المؤقت الافتراضي: {timer}"
+        f"• المؤقت الافتراضي: <b>{timer}</b>\n"
+        f"• الخلط العشوائي الافتراضي: {shuffle}\n"
+        f"• حد الأسئلة بالمحاولة: <b>{max_q}</b>\n"
+        f"• تحكم الطالب بالإعدادات: {student_cfg}"
     )
 
 
@@ -334,6 +384,60 @@ async def quiz_settings_cycle_timer(message: Message) -> None:
     idx = _TIMER_CYCLE.index(cur) if cur in _TIMER_CYCLE else 0
     nxt = _TIMER_CYCLE[(idx + 1) % len(_TIMER_CYCLE)]
     await set_quiz_default_timer(nxt)
+    _USER_PREFS.clear()
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith(("📨 العرض:", "📚 العرض:")))
+async def quiz_settings_toggle_mode(message: Message) -> None:
+    cur = await get_quiz_delivery_mode()
+    await set_quiz_delivery_mode("batch" if cur == "sequential" else "sequential")
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("📍 مكان التوقيع:"))
+async def quiz_settings_cycle_branding_place(message: Message) -> None:
+    cur = await get_quiz_branding_place()
+    idx = _BRAND_PLACE_CYCLE.index(cur) if cur in _BRAND_PLACE_CYCLE else 0
+    await set_quiz_branding_place(_BRAND_PLACE_CYCLE[(idx + 1) % len(_BRAND_PLACE_CYCLE)])
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("🔀 الخلط الافتراضي:"))
+async def quiz_settings_toggle_default_shuffle(message: Message) -> None:
+    cur = await get_quiz_default_shuffle()
+    await set_quiz_default_shuffle(not cur)
+    _USER_PREFS.clear()
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("🔢 حد الأسئلة:"))
+async def quiz_settings_cycle_max_q(message: Message) -> None:
+    cur = await get_quiz_max_questions()
+    idx = _MAX_Q_CYCLE.index(cur) if cur in _MAX_Q_CYCLE else 0
+    await set_quiz_max_questions(_MAX_Q_CYCLE[(idx + 1) % len(_MAX_Q_CYCLE)])
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_settings_kb(),
+    )
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith(("🎛 تحكم الطالب:", "🔐 تحكم الطالب:")))
+async def quiz_settings_toggle_student_cfg(message: Message) -> None:
+    cur = await get_quiz_allow_student_config()
+    await set_quiz_allow_student_config(not cur)
     await message.answer(
         await _settings_status_text(message.bot),
         reply_markup=await build_quiz_settings_kb(),
@@ -913,6 +1017,9 @@ async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | in
     global_brand = await get_quiz_branding_enabled()
     uname = await _get_bot_username(bot)
     branding = await get_quiz_branding_text(uname) if (quiz.use_branding and global_brand) else None
+    bplace = await get_quiz_branding_place()
+    q_brand = branding if bplace in ("question", "both") else None
+    e_brand = branding if bplace in ("explanation", "both") else None
     protect = await get_quiz_protect_content()
     questions = prepare_quiz_questions(quiz.questions, shuffle=False)
 
@@ -933,11 +1040,11 @@ async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | in
         for idx, q in enumerate(questions):
             await bot.send_poll(
                 chat_id=chat_target,
-                question=format_poll_question(q["q"], idx + 1, len(questions), branding),
+                question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
                 options=q["options"],
                 type="quiz",
                 correct_option_id=q["answer"],
-                explanation=q["explanation"],
+                explanation=format_poll_explanation(q["explanation"], e_brand),
                 is_anonymous=True,  # Channels require anonymous polls
                 protect_content=protect,
             )
@@ -1033,7 +1140,8 @@ async def quiz_student_back(message: Message, state: FSMContext) -> None:
 async def _get_user_run_prefs(user_id: int) -> dict[str, Any]:
     if user_id not in _USER_PREFS:
         default_t = await get_quiz_default_timer()
-        _USER_PREFS[user_id] = {"shuffle": False, "timer": default_t}
+        default_shuf = await get_quiz_default_shuffle()
+        _USER_PREFS[user_id] = {"shuffle": default_shuf, "timer": default_t}
     return _USER_PREFS[user_id]
 
 
@@ -1047,27 +1155,51 @@ async def _show_student_quiz_card(target_msg: Message, quiz_id: int, user_id: in
             await target_msg.answer(txt)
         return
 
-    prefs = await _get_user_run_prefs(user_id)
+    allow_cfg = await get_quiz_allow_student_config()
+    mode = await get_quiz_delivery_mode()
+    max_q = await get_quiz_max_questions()
+    total_avail = len(quiz.questions)
+    effective_total = min(total_avail, max_q) if max_q > 0 else total_avail
+
+    if allow_cfg:
+        prefs = await _get_user_run_prefs(user_id)
+        shuffle = prefs["shuffle"]
+        timer = prefs["timer"]
+    else:
+        shuffle = await get_quiz_default_shuffle()
+        timer = await get_quiz_default_timer()
+
     best = await get_user_best_attempt(quiz_id, user_id)
     best_line = f"\n🏆 أفضل نتيجة لك: <b>{best.score} / {best.total}</b>" if best else ""
 
-    shuffle_label = "🔀 عشوائي (الأسئلة + الخيارات)" if prefs["shuffle"] else "🔢 بالترتيب"
-    timer_label = _fmt_timer(prefs["timer"])
+    shuffle_label = "🔀 عشوائي (الأسئلة + الخيارات)" if shuffle else "🔢 بالترتيب"
+    timer_label = _fmt_timer(timer)
+    mode_hint = (
+        "اضغط <b>ابدأ الكويز</b> وسينزل كل سؤال تلقائياً بعد إجابتك مع التصحيح والنتيجة النهائية!"
+        if mode == "sequential"
+        else "اضغط <b>ابدأ الكويز</b> وستنزل لك جميع الأسئلة مباشرة لتتدرب عليها!"
+    )
+    count_str = f"{effective_total} (من أصل {total_avail})" if max_q > 0 and max_q < total_avail else str(total_avail)
 
     text = (
         f"📝 <b>{html_mod.escape(quiz.title)}</b>\n"
         f"{'─' * 16}\n"
-        f"📊 عدد الأسئلة: <b>{len(quiz.questions)}</b>"
+        f"📊 عدد الأسئلة: <b>{count_str}</b>"
         f"{best_line}\n\n"
         f"• الترتيب: <b>{shuffle_label}</b>\n"
         f"• المؤقت لكل سؤال: <b>{timer_label}</b>\n\n"
-        f"اضغط <b>ابدأ الكويز</b> وسينزل كل سؤال تلقائياً بعد إجابتك مع التصحيح والنتيجة النهائية!"
+        f"{mode_hint}"
     )
     builder = InlineKeyboardBuilder()
-    builder.button(text="🔀 تبديل الترتيب", callback_data=f"qrun:shuf:{quiz_id}")
-    builder.button(text=f"⏱ المؤقت: {timer_label}", callback_data=f"qrun:timer:{quiz_id}")
-    builder.button(text="🚀 ابدأ الكويز الآن", callback_data=f"qrun:start:{quiz_id}")
-    builder.adjust(2, 1)
+    if allow_cfg:
+        builder.button(text="🔀 تبديل الترتيب", callback_data=f"qrun:shuf:{quiz_id}")
+        if mode == "sequential":
+            builder.button(text=f"⏱ المؤقت: {timer_label}", callback_data=f"qrun:timer:{quiz_id}")
+        builder.button(text="🚀 ابدأ الكويز الآن", callback_data=f"qrun:start:{quiz_id}")
+        builder.adjust(2, 1) if mode == "sequential" else builder.adjust(1)
+    else:
+        builder.button(text="🚀 ابدأ الكويز الآن", callback_data=f"qrun:start:{quiz_id}")
+        builder.adjust(1)
 
     if edit:
         await target_msg.edit_text(text, reply_markup=builder.as_markup())
@@ -1139,17 +1271,18 @@ async def _send_next_poll(bot: Bot, user_id: int) -> None:
 
     q = questions[idx]
     timer = sess["timer"]
-    branding = sess["branding"]
+    q_brand = sess["q_brand"]
+    e_brand = sess["e_brand"]
     protect = sess["protect"]
 
     try:
         sent = await bot.send_poll(
             chat_id=sess["chat_id"],
-            question=format_poll_question(q["q"], idx + 1, total, branding),
+            question=format_poll_question(q["q"], idx + 1, total, q_brand),
             options=q["options"],
             type="quiz",
             correct_option_id=q["answer"],
-            explanation=q["explanation"],
+            explanation=format_poll_explanation(q["explanation"], e_brand),
             is_anonymous=False,
             open_period=timer if timer >= 5 else None,
             protect_content=protect,
@@ -1254,11 +1387,19 @@ async def _start_quiz_session(
         await bot.send_message(chat_id, "❌ هذا الكويز غير متاح حالياً.")
         return
 
-    prefs = await _get_user_run_prefs(user_id)
-    shuffle = prefs["shuffle"] if force_shuffle is None else force_shuffle
-    timer = prefs["timer"]
+    allow_cfg = await get_quiz_allow_student_config()
+    if allow_cfg:
+        prefs = await _get_user_run_prefs(user_id)
+        shuffle = prefs["shuffle"] if force_shuffle is None else force_shuffle
+        timer = prefs["timer"]
+    else:
+        shuffle = await get_quiz_default_shuffle() if force_shuffle is None else force_shuffle
+        timer = await get_quiz_default_timer()
 
+    max_q = await get_quiz_max_questions()
     questions = prepare_quiz_questions(quiz.questions, shuffle=shuffle)
+    if max_q > 0 and len(questions) > max_q:
+        questions = questions[:max_q]
     if not questions:
         await bot.send_message(chat_id, "❌ لا توجد أسئلة صالحة في هذا الكويز.")
         return
@@ -1266,9 +1407,43 @@ async def _start_quiz_session(
     global_brand = await get_quiz_branding_enabled()
     uname = await _get_bot_username(bot)
     branding = await get_quiz_branding_text(uname) if (quiz.use_branding and global_brand) else None
+    bplace = await get_quiz_branding_place()
+    q_brand = branding if bplace in ("question", "both") else None
+    e_brand = branding if bplace in ("explanation", "both") else None
     protect = await get_quiz_protect_content()
+    mode = await get_quiz_delivery_mode()
 
     _cleanup_session(user_id)
+
+    if mode == "batch":
+        await bot.send_message(
+            chat_id,
+            f"📚 <b>{html_mod.escape(quiz.title)}</b> ({len(questions)} سؤال)\n"
+            f"جاري إرسال جميع الأسئلة الآن:",
+        )
+        for idx, q in enumerate(questions):
+            try:
+                await bot.send_poll(
+                    chat_id=chat_id,
+                    question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
+                    options=q["options"],
+                    type="quiz",
+                    correct_option_id=q["answer"],
+                    explanation=format_poll_explanation(q["explanation"], e_brand),
+                    is_anonymous=False,
+                    protect_content=protect,
+                )
+                await asyncio.sleep(0.55)
+            except Exception as e:
+                logger.exception("Batch quiz send_poll error for user %s: %s", user_id, e)
+                break
+        builder = InlineKeyboardBuilder()
+        builder.button(text="🔄 إعادة الكويز", callback_data=f"qrun:start:{quiz.id}")
+        builder.button(text="🔀 إعادة عشوائي", callback_data=f"qrun:start_shuf:{quiz.id}")
+        builder.adjust(2)
+        await bot.send_message(chat_id, "✅ تم إرسال جميع أسئلة الكويز! بالتوفيق.", reply_markup=builder.as_markup())
+        return
+
     _ACTIVE_SESSIONS[user_id] = {
         "quiz_id": quiz.id,
         "title": quiz.title,
@@ -1278,7 +1453,8 @@ async def _start_quiz_session(
         "score": 0,
         "skipped": 0,
         "timer": timer,
-        "branding": branding,
+        "q_brand": q_brand,
+        "e_brand": e_brand,
         "protect": protect,
         "started_at": time.monotonic(),
         "current_poll_id": None,
@@ -1347,6 +1523,7 @@ async def quiz_run_callback(callback: CallbackQuery) -> None:
 @router.poll_answer()
 async def quiz_poll_answer_handler(poll_answer: PollAnswer, bot: Bot) -> None:
     poll_id = poll_answer.poll_id
+    logger.info("Quiz poll_answer received: poll_id=%s user=%s options=%s", poll_id, poll_answer.user.id if poll_answer.user else None, poll_answer.option_ids)
     user_id = _POLL_TO_USER.pop(poll_id, None)
     if user_id is None:
         return

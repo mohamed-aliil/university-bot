@@ -110,6 +110,57 @@ async def set_quiz_default_timer(seconds: int) -> None:
     await set_bot_setting("quiz_default_timer", str(max(0, seconds)))
 
 
+async def get_quiz_delivery_mode() -> str:
+    """'sequential' (one-by-one with score) or 'batch' (all questions at once)."""
+    val = await get_bot_setting("quiz_delivery_mode")
+    return val if val in ("sequential", "batch") else "sequential"
+
+
+async def set_quiz_delivery_mode(mode: str) -> None:
+    await set_bot_setting("quiz_delivery_mode", mode if mode in ("sequential", "batch") else "sequential")
+
+
+async def get_quiz_branding_place() -> str:
+    """'question', 'explanation', or 'both'."""
+    val = await get_bot_setting("quiz_branding_place")
+    return val if val in ("question", "explanation", "both") else "question"
+
+
+async def set_quiz_branding_place(place: str) -> None:
+    await set_bot_setting("quiz_branding_place", place if place in ("question", "explanation", "both") else "question")
+
+
+async def get_quiz_default_shuffle() -> bool:
+    val = await get_bot_setting("quiz_default_shuffle")
+    return val == "1"
+
+
+async def set_quiz_default_shuffle(enabled: bool) -> None:
+    await set_bot_setting("quiz_default_shuffle", "1" if enabled else "0")
+
+
+async def get_quiz_allow_student_config() -> bool:
+    val = await get_bot_setting("quiz_allow_student_config")
+    return True if val is None else (val == "1")
+
+
+async def set_quiz_allow_student_config(allowed: bool) -> None:
+    await set_bot_setting("quiz_allow_student_config", "1" if allowed else "0")
+
+
+async def get_quiz_max_questions() -> int:
+    """0 = all questions; otherwise cap per attempt."""
+    val = await get_bot_setting("quiz_max_questions")
+    try:
+        return max(0, int(val)) if val is not None else 0
+    except ValueError:
+        return 0
+
+
+async def set_quiz_max_questions(count: int) -> None:
+    await set_bot_setting("quiz_max_questions", str(max(0, count)))
+
+
 # ─── Folders CRUD ───
 
 async def add_quiz_folder(name: str, parent_id: int | None = None) -> QuizFolder:
