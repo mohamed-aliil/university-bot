@@ -134,6 +134,9 @@ def _cleanup_session(user_id: int) -> None:
 
 class QuizSettingsState(StatesGroup):
     menu = State()
+    status_menu = State()
+    protection_menu = State()
+    exam_menu = State()
     editing_branding = State()
 
 
@@ -153,36 +156,63 @@ class QuizStudentState(StatesGroup):
 
 # ─── Keyboards (no emojis) ───
 
-async def build_quiz_settings_kb() -> ReplyKeyboardMarkup:
+def build_quiz_settings_root_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="التشغيل والظهور"), KeyboardButton(text="الحماية والتوقيع")],
+            [KeyboardButton(text="إعدادات الاختبار")],
+            [KeyboardButton(text="رجوع")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+def build_quiz_status_kb() -> ReplyKeyboardMarkup:
     active = is_quiz_active()
     hidden = is_quiz_hidden()
-    protect = await get_quiz_protect_content()
-    branding = await get_quiz_branding_enabled()
-    bplace = await get_quiz_branding_place()
-    mode = await get_quiz_delivery_mode()
-    timer = await get_quiz_default_timer()
-    shuffle = await get_quiz_default_shuffle()
-    student_cfg = await get_quiz_allow_student_config()
-    max_q = await get_quiz_max_questions()
-
-    mode_btn = "العرض: سؤال ورا سؤال" if mode == "sequential" else "العرض: دفعة واحدة"
-
     return ReplyKeyboardMarkup(
         keyboard=[
             [
                 KeyboardButton(text="إيقاف الكويزات" if active else "تشغيل الكويزات"),
                 KeyboardButton(text="إظهار زر الكويزات" if hidden else "إخفاء زر الكويزات"),
             ],
+            [KeyboardButton(text="رجوع")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def build_quiz_protection_kb() -> ReplyKeyboardMarkup:
+    protect = await get_quiz_protect_content()
+    branding = await get_quiz_branding_enabled()
+    bplace = await get_quiz_branding_place()
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="منع التوجيه: مفعل" if protect else "منع التوجيه: معطل"),
+                KeyboardButton(text="توقيع البوت: مفعل" if branding else "توقيع البوت: معطل"),
+            ],
+            [
+                KeyboardButton(text=f"مكان التوقيع: {_BRAND_PLACE_LABELS.get(bplace, bplace)}"),
+                KeyboardButton(text="تعديل نص التوقيع"),
+            ],
+            [KeyboardButton(text="رجوع")],
+        ],
+        resize_keyboard=True,
+    )
+
+
+async def build_quiz_exam_kb() -> ReplyKeyboardMarkup:
+    mode = await get_quiz_delivery_mode()
+    timer = await get_quiz_default_timer()
+    shuffle = await get_quiz_default_shuffle()
+    student_cfg = await get_quiz_allow_student_config()
+    max_q = await get_quiz_max_questions()
+    mode_btn = "العرض: سؤال ورا سؤال" if mode == "sequential" else "العرض: دفعة واحدة"
+    return ReplyKeyboardMarkup(
+        keyboard=[
             [
                 KeyboardButton(text=mode_btn),
-                KeyboardButton(text="منع التوجيه: مفعل" if protect else "منع التوجيه: معطل"),
-            ],
-            [
-                KeyboardButton(text="توقيع البوت: مفعل" if branding else "توقيع البوت: معطل"),
-                KeyboardButton(text=f"مكان التوقيع: {_BRAND_PLACE_LABELS.get(bplace, bplace)}"),
-            ],
-            [
-                KeyboardButton(text="تعديل نص التوقيع"),
                 KeyboardButton(text=f"المؤقت الافتراضي: {_fmt_timer(timer)}"),
             ],
             [
@@ -332,7 +362,7 @@ async def quiz_settings_entry(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.menu)
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=build_quiz_settings_root_kb(),
     )
 
 
@@ -342,45 +372,85 @@ async def quiz_settings_back(message: Message, state: FSMContext) -> None:
     await message.answer("الإعدادات:", reply_markup=settings_keyboard())
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.in_(["تشغيل الكويزات", "إيقاف الكويزات"]))
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "التشغيل والظهور")
+async def quiz_settings_open_status(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.status_menu)
+    await message.answer("التشغيل والظهور:", reply_markup=build_quiz_status_kb())
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "الحماية والتوقيع")
+async def quiz_settings_open_protection(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.protection_menu)
+    await message.answer("الحماية والتوقيع:", reply_markup=await build_quiz_protection_kb())
+
+
+@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "إعدادات الاختبار")
+async def quiz_settings_open_exam(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.exam_menu)
+    await message.answer("إعدادات الاختبار:", reply_markup=await build_quiz_exam_kb())
+
+
+@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
+async def quiz_settings_sub_back(message: Message, state: FSMContext) -> None:
+    await state.set_state(QuizSettingsState.menu)
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=build_quiz_settings_root_kb(),
+    )
+
+
+@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(["تشغيل الكويزات", "إيقاف الكويزات"]))
 async def quiz_settings_toggle_active(message: Message) -> None:
     await set_quiz_active(message.text == "تشغيل الكويزات")
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=build_quiz_status_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.in_(["إظهار زر الكويزات", "إخفاء زر الكويزات"]))
+@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(["إظهار زر الكويزات", "إخفاء زر الكويزات"]))
 async def quiz_settings_toggle_hidden(message: Message) -> None:
     await set_quiz_hidden(message.text == "إخفاء زر الكويزات")
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=build_quiz_status_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("منع التوجيه:"))
+@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("منع التوجيه:"))
 async def quiz_settings_toggle_protect(message: Message) -> None:
     cur = await get_quiz_protect_content()
     await set_quiz_protect_content(not cur)
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_protection_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("توقيع البوت:"))
+@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("توقيع البوت:"))
 async def quiz_settings_toggle_branding(message: Message) -> None:
     cur = await get_quiz_branding_enabled()
     await set_quiz_branding_enabled(not cur)
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_protection_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("المؤقت الافتراضي:"))
+@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("مكان التوقيع:"))
+async def quiz_settings_cycle_branding_place(message: Message) -> None:
+    cur = await get_quiz_branding_place()
+    idx = _BRAND_PLACE_CYCLE.index(cur) if cur in _BRAND_PLACE_CYCLE else 0
+    await set_quiz_branding_place(_BRAND_PLACE_CYCLE[(idx + 1) % len(_BRAND_PLACE_CYCLE)])
+    await message.answer(
+        await _settings_status_text(message.bot),
+        reply_markup=await build_quiz_protection_kb(),
+    )
+
+
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("المؤقت الافتراضي:"))
 async def quiz_settings_cycle_timer(message: Message) -> None:
     cur = await get_quiz_default_timer()
     idx = _TIMER_CYCLE.index(cur) if cur in _TIMER_CYCLE else 0
@@ -388,64 +458,53 @@ async def quiz_settings_cycle_timer(message: Message) -> None:
     _USER_PREFS.clear()
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_exam_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("العرض:"))
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("العرض:"))
 async def quiz_settings_toggle_mode(message: Message) -> None:
     cur = await get_quiz_delivery_mode()
     await set_quiz_delivery_mode("batch" if cur == "sequential" else "sequential")
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_exam_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("مكان التوقيع:"))
-async def quiz_settings_cycle_branding_place(message: Message) -> None:
-    cur = await get_quiz_branding_place()
-    idx = _BRAND_PLACE_CYCLE.index(cur) if cur in _BRAND_PLACE_CYCLE else 0
-    await set_quiz_branding_place(_BRAND_PLACE_CYCLE[(idx + 1) % len(_BRAND_PLACE_CYCLE)])
-    await message.answer(
-        await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
-    )
-
-
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("الخلط الافتراضي:"))
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("الخلط الافتراضي:"))
 async def quiz_settings_toggle_default_shuffle(message: Message) -> None:
     cur = await get_quiz_default_shuffle()
     await set_quiz_default_shuffle(not cur)
     _USER_PREFS.clear()
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_exam_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("حد الأسئلة:"))
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("حد الأسئلة:"))
 async def quiz_settings_cycle_max_q(message: Message) -> None:
     cur = await get_quiz_max_questions()
     idx = _MAX_Q_CYCLE.index(cur) if cur in _MAX_Q_CYCLE else 0
     await set_quiz_max_questions(_MAX_Q_CYCLE[(idx + 1) % len(_MAX_Q_CYCLE)])
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_exam_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.startswith("تحكم الطالب:"))
+@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("تحكم الطالب:"))
 async def quiz_settings_toggle_student_cfg(message: Message) -> None:
     cur = await get_quiz_allow_student_config()
     await set_quiz_allow_student_config(not cur)
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_exam_kb(),
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "تعديل نص التوقيع")
+@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text == "تعديل نص التوقيع")
 async def quiz_settings_edit_branding_prompt(message: Message, state: FSMContext) -> None:
     uname = await _get_bot_username(message.bot)
     cur = await get_quiz_branding_text(uname)
@@ -461,10 +520,10 @@ async def quiz_settings_edit_branding_prompt(message: Message, state: FSMContext
 
 @router.message(QuizSettingsState.editing_branding, AdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_edit_branding_cancel(message: Message, state: FSMContext) -> None:
-    await state.set_state(QuizSettingsState.menu)
+    await state.set_state(QuizSettingsState.protection_menu)
     await message.answer(
         await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_protection_kb(),
     )
 
 
@@ -475,10 +534,10 @@ async def quiz_settings_edit_branding_save(message: Message, state: FSMContext) 
         await message.answer("النص يجب أن يكون بين 1 و 80 حرفاً.")
         return
     await set_quiz_branding_text(txt)
-    await state.set_state(QuizSettingsState.menu)
+    await state.set_state(QuizSettingsState.protection_menu)
     await message.answer(
         "تم تحديث نص التوقيع.\n\n" + await _settings_status_text(message.bot),
-        reply_markup=await build_quiz_settings_kb(),
+        reply_markup=await build_quiz_protection_kb(),
     )
 
 
