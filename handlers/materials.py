@@ -47,6 +47,7 @@ class MState(StatesGroup):
     browsing = State()
     add_folder = State()
     add_item_title = State()
+    bulk_forward_items = State()
     deleting = State()
     edit_menu = State()
     rename_folder = State()
@@ -80,7 +81,8 @@ def build_kb(folders: list, items: list) -> ReplyKeyboardMarkup:
     if row:
         kb.append(row)
     kb.append([KeyboardButton(text="إضافة مجلد"), KeyboardButton(text="إضافة محتوى")])
-    kb.append([KeyboardButton(text="حذف"), KeyboardButton(text="رجوع")])
+    kb.append([KeyboardButton(text="تحويل شيتات"), KeyboardButton(text="حذف")])
+    kb.append([KeyboardButton(text="رجوع")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
@@ -195,6 +197,123 @@ async def add_item_title_save(message: Message, state: FSMContext) -> None:
     await state.set_state(MState.edit_menu)
     header = f"📄 {title}\n{'═' * 15}\nلا توجد روابط.\n"
     await message.answer(header, reply_markup=content_edit_kb())
+
+
+_BULK_FOLDER_BUFFERS: dict[int, dict] = {}
+_BULK_LINK_BUFFERS: dict[int, dict] = {}
+
+
+def _auto_title_from_message(message: Message, fallback_idx: int) -> str:
+    """Derive a clean Arabic/English item title from a forwarded file or post."""
+    if message.document and message.document.file_name:
+        raw = message.document.file_name.strip()
+        raw = re.sub(r"\.(pdf|docx?|pptx?|xlsx?|zip|rar|txt|mp4|mp3)$", "", raw, flags=re.IGNORECASE)
+        raw = raw.replace("_", " ").strip()
+        if raw:
+            return raw[:80]
+    cap = (message.caption or message.text or "").strip()
+    if cap:
+        first_line = cap.splitlines()[0].strip()
+        if first_line:
+            return first_line[:80]
+    return f"شيت {fallback_idx}"
+
+
+def _sort_key_for_message(message: Message) -> tuple[int, int]:
+    """Order forwarded messages by original channel message_id first, then chat message_id."""
+    fo = getattr(message, "forward_origin", None)
+    f_mid = getattr(fo, "message_id", None) or getattr(message, "forward_from_message_id", None)
+    return (int(f_mid) if f_mid else 10**12, int(message.message_id))
+
+
+@router.message(MState.browsing, AdminFilter(), F.text == "تحويل شيتات")
+async def bulk_forward_start(message: Message, state: FSMContext) -> None:
+    fid = (await state.get_data()).get("folder_id")
+    if not fid:
+        await message.answer("ادخل مجلداً أولاً ثم اضغط تحويل شيتات.")
+        return
+    old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
+    if old and old.get("task") and not old["task"].done():
+        old["task"].cancel()
+    await state.set_state(MState.bulk_forward_items)
+    await message.answer(
+        "حوّل (Forward) الشيتات أو الملفات من أي قناة خاصة أو عامة هنا دفعة واحدة (أو ارفعها مباشرة من جهازك).\n"
+        "- تأكد أن البوت مشرف في القناة الخاصة.\n"
+        "- سيتم إنشاء محتوى لكل ملف باسمه تلقائياً وبنفس الترتيب الدقيق.\n"
+        "- عند الانتهاء اضغط رجوع.",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(MState.bulk_forward_items, AdminFilter(), F.text.in_(["رجوع", "🔙 رجوع"]))
+async def bulk_forward_done(message: Message, state: FSMContext) -> None:
+    old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
+    if old and old.get("task") and not old["task"].done():
+        old["task"].cancel()
+    fid = (await state.get_data()).get("folder_id")
+    await state.set_state(MState.browsing)
+    await render_admin(message, fid)
+
+
+@router.message(MState.bulk_forward_items, AdminFilter())
+async def bulk_forward_receive(message: Message, state: FSMContext) -> None:
+    uid = message.from_user.id
+    fid = (await state.get_data()).get("folder_id")
+    if not fid:
+        await state.set_state(MState.browsing)
+        await render_admin(message, None)
+        return
+
+    entry = _BULK_FOLDER_BUFFERS.get(uid)
+    if entry is None:
+        entry = {"folder_id": fid, "messages": [], "task": None, "last_msg": message}
+        _BULK_FOLDER_BUFFERS[uid] = entry
+
+    entry["messages"].append(message)
+    entry["last_msg"] = message
+
+    if entry["task"] and not entry["task"].done():
+        entry["task"].cancel()
+
+    async def _flush_bulk_folder() -> None:
+        try:
+            await asyncio.sleep(1.2)
+            cur = _BULK_FOLDER_BUFFERS.pop(uid, None)
+            if not cur or not cur["messages"]:
+                return
+            ordered = sorted(cur["messages"], key=_sort_key_for_message)
+            folder_id = cur["folder_id"]
+            saved_titles = []
+            for idx, m in enumerate(ordered, 1):
+                title = _auto_title_from_message(m, idx)
+                ci = await add_content_item(folder_id=folder_id, title=title)
+                ok = await _extract_and_save_forwarded_message(m, ci.id)
+                if ok:
+                    saved_titles.append(title)
+                else:
+                    await remove_content_item(ci.id)
+            if saved_titles:
+                await save_admin_action(
+                    uid,
+                    cur["last_msg"].from_user.full_name or "",
+                    "add_content",
+                    f"تحويل {len(saved_titles)} شيت",
+                )
+                lines = "\n".join(f"{i}. {t}" for i, t in enumerate(saved_titles[:25], 1))
+                extra = f"\n… و {len(saved_titles) - 25} أخرى" if len(saved_titles) > 25 else ""
+                await cur["last_msg"].answer(
+                    f"تم حفظ {len(saved_titles)} شيت بالترتيب:\n{lines}{extra}\n\n"
+                    "يمكنك تحويل المزيد الآن أو الضغط على رجوع.",
+                    parse_mode=None,
+                )
+            else:
+                await cur["last_msg"].answer("لم يتم العثور على ملفات أو منشورات صالحة. حوّل الملفات من القناة أو اضغط رجوع.")
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Bulk folder forward error: %s", exc)
+
+    entry["task"] = asyncio.create_task(_flush_bulk_folder())
 
 
 # ─── Delete by name ───
@@ -678,37 +797,68 @@ async def edit_title_save(message: Message, state: FSMContext) -> None:
 async def edit_addlink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
+    uid = message.from_user.id
     text = (message.text or message.caption or "").strip()
-    if text == "رجوع":
+    if text in ("رجوع", "🔙 رجوع"):
+        old = _BULK_LINK_BUFFERS.pop(uid, None)
+        if old and old.get("task") and not old["task"].done():
+            old["task"].cancel()
         await state.set_state(MState.edit_menu)
-        await message.answer("🔙 تم الإلغاء.", reply_markup=content_edit_kb())
+        await message.answer("تم العودة لقائمة تعديل المحتوى.", reply_markup=content_edit_kb())
         return
 
-    # 1) Check if the admin forwarded a message (Poll, Quiz, PDF, photo, video, text, etc.) or sent a Poll/file directly
-    if not (text and LINK_REGEX.search(text)):
-        if await _extract_and_save_forwarded_message(message, item_id):
-            links = await get_content_links(item_id)
-            t = "✅ تم حفظ المنشور/الاستبيان بنجاح!\n" + "\n".join(f"{idx}. {lnk.link}" for idx, lnk in enumerate(links, 1))
-            await state.set_state(MState.edit_menu)
-            await message.answer(t, reply_markup=content_edit_kb())
-            return
-
-    # 2) Otherwise parse URLs
-    urls = [u.strip() for u in text.split("\n") if u.strip()]
-    results = await asyncio.gather(*(_add_one_link(message, item_id, url) for url in urls)) if urls else []
-    added = sum(1 for ok in results if ok)
-    failed = sum(1 for ok in results if not ok)
-
-    if not added and await _extract_and_save_forwarded_message(message, item_id):
-        added = 1
+    # 1) If URLs were pasted explicitly, process them immediately in order
+    if text and LINK_REGEX.search(text):
+        urls = [u.strip() for u in text.split("\n") if u.strip()]
+        added = 0
         failed = 0
+        for url in urls:
+            if await _add_one_link(message, item_id, url):
+                added += 1
+            else:
+                failed += 1
+        t = f"تمت إضافة {added} رابط بالترتيب" + ("." if not failed else f"، فشل {failed} رابط غير صالح.")
+        if added:
+            links = await get_content_links(item_id)
+            t += "\n" + "\n".join(f"{idx}. {lnk.link}" for idx, lnk in enumerate(links, 1))
+        await message.answer(t + "\n\nيمكنك إضافة المزيد أو الضغط على رجوع.", parse_mode=None)
+        return
 
-    t = f"✅ تمت إضافة {added} رابط" + ("." if not failed else f"، فشل {failed} رابط غير صالح.")
-    if added:
-        links = await get_content_links(item_id)
-        t += "\n" + "\n".join(f"{idx}. {lnk.link}" for idx, lnk in enumerate(links, 1))
-    await state.set_state(MState.edit_menu)
-    await message.answer(t, reply_markup=content_edit_kb())
+    # 2) Otherwise buffer forwarded/uploaded files so bulk forwards stay in exact order
+    entry = _BULK_LINK_BUFFERS.get(uid)
+    if entry is None:
+        entry = {"item_id": item_id, "messages": [], "task": None, "last_msg": message}
+        _BULK_LINK_BUFFERS[uid] = entry
+
+    entry["messages"].append(message)
+    entry["last_msg"] = message
+
+    if entry["task"] and not entry["task"].done():
+        entry["task"].cancel()
+
+    async def _flush_bulk_links() -> None:
+        try:
+            await asyncio.sleep(1.1)
+            cur = _BULK_LINK_BUFFERS.pop(uid, None)
+            if not cur or not cur["messages"]:
+                return
+            ordered = sorted(cur["messages"], key=_sort_key_for_message)
+            saved = 0
+            for m in ordered:
+                if await _extract_and_save_forwarded_message(m, cur["item_id"]):
+                    saved += 1
+            if saved:
+                links = await get_content_links(cur["item_id"])
+                t = f"تم حفظ {saved} ملف/منشور بالترتيب (الإجمالي: {len(links)}).\nيمكنك تحويل المزيد الآن أو الضغط على رجوع."
+                await cur["last_msg"].answer(t, parse_mode=None)
+            else:
+                await cur["last_msg"].answer("تعذر حفظ الرسالة. أرسل رابطاً أو حوّل ملفاً من القناة، أو اضغط رجوع.")
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Bulk link forward error: %s", exc)
+
+    entry["task"] = asyncio.create_task(_flush_bulk_links())
 
 
 async def _add_one_link(message: Message, item_id: int, url: str) -> bool:

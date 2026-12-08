@@ -342,44 +342,60 @@ async def list_channels(message: Message) -> None:
 async def add_channel_start(message: Message, state: FSMContext) -> None:
     await state.set_state(ChannelManageState.waiting_channel_input)
     await message.answer(
-        "✏️ أرسل رابط القناة أو المعرف (مثال: @qanat أو https://t.me/qanat أو -100123456):",
+        "أرسل رابط القناة أو المعرف (@qanat أو https://t.me/c/... أو -100123456)،\n"
+        "أو ببساطة قم بتحويل (Forward) أي رسالة من القناة الخاصة هنا مباشرة:",
         reply_markup=cancel_keyboard(),
     )
 
 
 @router.message(ChannelManageState.waiting_channel_input, SuperAdminFilter())
 async def add_channel_process(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
     channel_id = None
     channel_username = None
+    title = None
 
-    match = CHANNEL_REGEX.search(text)
-    if match:
-        channel_username = match.group(1)
-        channel_id = f"@{channel_username}"
-    elif text.startswith("-100") or text.lstrip("-").isdigit():
-        channel_id = text
-    elif text.startswith("@"):
-        channel_username = text[1:]
-        channel_id = text
+    # 1) Support forwarding any message directly from a private or public channel
+    fo = getattr(message, "forward_origin", None)
+    f_chat = getattr(fo, "chat", None) or getattr(message, "forward_from_chat", None)
+    if f_chat and getattr(f_chat, "id", None):
+        channel_id = str(f_chat.id)
+        channel_username = getattr(f_chat, "username", None)
+        title = getattr(f_chat, "title", None) or channel_username or channel_id
     else:
-        await message.answer("❌ رابط غير صالح. أرسل رابط قناة أو معرف (@username) أو ID.")
-        return
+        text = (message.text or "").strip()
+        priv_match = re.search(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)?", text)
+        if priv_match:
+            channel_id = f"-100{priv_match.group(1)}"
+        else:
+            match = CHANNEL_REGEX.search(text)
+            if match and match.group(1).lower() != "c":
+                channel_username = match.group(1)
+                channel_id = f"@{channel_username}"
+            elif text.startswith("-100") or text.lstrip("-").isdigit():
+                channel_id = text if text.startswith("-100") else f"-100{text.lstrip('-')}"
+            elif text.startswith("@"):
+                channel_username = text[1:]
+                channel_id = text
+            else:
+                await message.answer(
+                    "رابط غير صالح. أرسل رابط قناة (عامة أو خاصة t.me/c/...) أو معرف (@username) أو ID، أو حوّل رسالة من القناة الخاصة هنا."
+                )
+                return
 
     existing = await get_monitored_channel_by_channel_id(channel_id)
     if existing:
-        await message.answer("❌ هذه القناة مضافة بالفعل.", reply_markup=await channels_keyboard())
+        await message.answer("هذه القناة مضافة بالفعل.", reply_markup=await channels_keyboard())
         await state.clear()
         return
 
     try:
-        chat = await message.bot.get_chat(channel_id)
-        title = chat.title or channel_username or channel_id
+        chat = await message.bot.get_chat(int(channel_id) if channel_id.lstrip("-").isdigit() else channel_id)
+        title = chat.title or title or channel_username or channel_id
         if channel_username is None and hasattr(chat, "username") and chat.username:
             channel_username = chat.username
             channel_id = f"@{chat.username}"
     except Exception:
-        title = channel_username or channel_id
+        title = title or channel_username or channel_id
 
     await state.update_data(
         channel_id=channel_id,
@@ -388,9 +404,12 @@ async def add_channel_process(message: Message, state: FSMContext) -> None:
     )
     await state.set_state(ChannelManageState.waiting_mode)
     await message.answer(
-        f"✅ تم التعرف على القناة: {title}\n"
-        f"اختر وضع المراقبة:",
+        f"تم التعرف على القناة: {title}\n"
+        f"المعرف: {channel_id}\n"
+        "(تأكد أن البوت مشرف في هذه القناة)\n\n"
+        "اختر وضع المراقبة:",
         reply_markup=channels_mode_keyboard(),
+        parse_mode=None,
     )
 
 
