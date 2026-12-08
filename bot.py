@@ -293,7 +293,7 @@ async def main() -> None:
         builder = InlineKeyboardBuilder()
         builder.button(text="لقد اشتركت", callback_data="verify_subscription")
         if first.invite_link and first.invite_link.startswith("http"):
-            builder.button(text="📢 اضغط للاشتراك", url=first.invite_link)
+            builder.button(text="اضغط للاشتراك", url=first.invite_link)
         builder.adjust(1)
         await callback.message.edit_text(
             f"❌ لم تشترك في القناة التالية بعد:\n\n{link}",

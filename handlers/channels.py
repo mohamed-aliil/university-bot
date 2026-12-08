@@ -37,7 +37,7 @@ class ChannelManageState(StatesGroup):
 CHANNEL_REGEX = re.compile(r"(?:https?://)?t\.me/([a-zA-Z_]\w+)")
 
 
-@router.message(SuperAdminFilter(), F.text == "🔙 رجوع")
+@router.message(SuperAdminFilter(), F.text == "رجوع")
 async def back_from_sub_menus(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     if data.get("in_monitored_channels"):
@@ -67,7 +67,7 @@ async def back_from_sub_menus(message: Message, state: FSMContext) -> None:
     await back_to_main(message, state)
 
 
-@router.message(SuperAdminFilter(), F.text == "📰 تخصيص الأخبار")
+@router.message(SuperAdminFilter(), F.text == "تخصيص الأخبار")
 async def customize_news_button(message: Message, state: FSMContext) -> None:
     from services.news import load_templates
     await state.clear()
@@ -79,14 +79,14 @@ async def customize_news_button(message: Message, state: FSMContext) -> None:
     await message.answer(text, reply_markup=customize_news_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "📡 القنوات والأخبار")
+@router.message(SuperAdminFilter(), F.text == "القنوات والأخبار")
 async def channels_menu(message: Message, state: FSMContext) -> None:
     logger.info(f"channels_menu called by {message.from_user.id}")
     await state.clear()
     await message.answer("📡 القنوات والأخبار:", reply_markup=await channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "📡 القنوات المُراقبة")
+@router.message(SuperAdminFilter(), F.text == "القنوات المُراقبة")
 async def monitored_channels_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.update_data(in_monitored_channels=True)
@@ -100,7 +100,7 @@ async def required_channels_menu(message: Message, state: FSMContext) -> None:
     await message.answer("القنوات الإجبارية:", reply_markup=required_channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➕ إضافة قناة إجبارية")
+@router.message(SuperAdminFilter(), F.text == "إضافة قناة إجبارية")
 async def add_required_channel_start(message: Message, state: FSMContext) -> None:
     await state.set_state(ChannelManageState.waiting_required_channel)
     await message.answer(
@@ -187,7 +187,7 @@ async def list_required_channels(message: Message) -> None:
     await message.answer(text, reply_markup=required_channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➖ حذف قناة إجبارية")
+@router.message(SuperAdminFilter(), F.text == "حذف قناة إجبارية")
 async def delete_required_channel_start(message: Message, state: FSMContext) -> None:
     channels = await get_all_required_channels()
     if not channels:
@@ -223,14 +223,14 @@ async def delete_required_channel_confirm(message: Message, state: FSMContext) -
 
 # ─── Publish channels (where 📢 نشر sends messages) ───
 
-@router.message(SuperAdminFilter(), F.text == "📣 قنوات النشر")
+@router.message(SuperAdminFilter(), F.text == "قنوات النشر")
 async def publish_channels_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.update_data(in_publish_channels=True)
     await message.answer("📣 قنوات النشر:", reply_markup=publish_channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➕ إضافة قناة نشر")
+@router.message(SuperAdminFilter(), F.text == "إضافة قناة نشر")
 async def add_publish_channel_start(message: Message, state: FSMContext) -> None:
     await state.set_state(ChannelManageState.waiting_publish_channel)
     await message.answer(
@@ -277,7 +277,7 @@ async def add_publish_channel_process(message: Message, state: FSMContext) -> No
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "📋 عرض قنوات النشر")
+@router.message(SuperAdminFilter(), F.text == "عرض قنوات النشر")
 async def list_publish_channels(message: Message) -> None:
     channels = await get_all_publish_channels()
     if not channels:
@@ -289,7 +289,7 @@ async def list_publish_channels(message: Message) -> None:
     await message.answer(text, reply_markup=publish_channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➖ حذف قناة نشر")
+@router.message(SuperAdminFilter(), F.text == "حذف قناة نشر")
 async def delete_publish_channel_start(message: Message, state: FSMContext) -> None:
     channels = await get_all_publish_channels()
     if not channels:
@@ -323,7 +323,7 @@ async def delete_publish_channel_confirm(message: Message, state: FSMContext) ->
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "📋 عرض القنوات")
+@router.message(SuperAdminFilter(), F.text == "عرض القنوات")
 async def list_channels(message: Message) -> None:
     channels = await get_all_monitored_channels()
     if not channels:
@@ -338,7 +338,7 @@ async def list_channels(message: Message) -> None:
     await message.answer(text, reply_markup=await channels_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➕ إضافة قناة")
+@router.message(SuperAdminFilter(), F.text == "إضافة قناة")
 async def add_channel_start(message: Message, state: FSMContext) -> None:
     await state.set_state(ChannelManageState.waiting_channel_input)
     await message.answer(
@@ -399,7 +399,7 @@ async def add_channel_mode(message: Message, state: FSMContext) -> None:
     text = message.text.strip()
     data = await state.get_data()
 
-    if text == "🖐 يدوي":
+    if text == "يدوي":
         mc = await add_monitored_channel(
             channel_id=data["channel_id"],
             channel_username=data.get("channel_username"),
@@ -414,7 +414,7 @@ async def add_channel_mode(message: Message, state: FSMContext) -> None:
         )
         await state.clear()
 
-    elif text == "🤖 تلقائي":
+    elif text == "تلقائي":
         mc = await add_monitored_channel(
             channel_id=data["channel_id"],
             channel_username=data.get("channel_username"),
@@ -436,7 +436,7 @@ async def add_channel_mode(message: Message, state: FSMContext) -> None:
         await message.answer("❌ اختر 🖐 يدوي أو 🤖 تلقائي.")
 
 
-@router.message(SuperAdminFilter(), F.text == "➖ حذف قناة")
+@router.message(SuperAdminFilter(), F.text == "حذف قناة")
 async def delete_channel_start(message: Message, state: FSMContext) -> None:
     channels = await get_all_monitored_channels()
     if not channels:
@@ -578,8 +578,8 @@ def channels_mode_keyboard():
     from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🖐 يدوي"), KeyboardButton(text="🤖 تلقائي")],
-            [KeyboardButton(text="🔙 رجوع")],
+            [KeyboardButton(text="يدوي"), KeyboardButton(text="تلقائي")],
+            [KeyboardButton(text="رجوع")],
         ],
         resize_keyboard=True,
     )

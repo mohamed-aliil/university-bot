@@ -540,7 +540,7 @@ class AIAdminState(StatesGroup):
     smart_mode = State()
 
 
-@router.message(AdminFilter(), F.text == "🤖 نَافِذَة الـ AI")
+@router.message(AdminFilter(), F.text == "نَافِذَة الـ AI")
 async def ai_admin_panel(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("🤖 نَافِذَة الـ AI:", reply_markup=ai_admin_keyboard())
@@ -548,19 +548,19 @@ async def ai_admin_panel(message: Message, state: FSMContext) -> None:
 
 # ─── QA folder ───
 
-@router.message(AdminFilter(), F.text == "📚 الأسئلة")
+@router.message(AdminFilter(), F.text == "الأسئلة")
 async def ai_qa_folder(message: Message) -> None:
     await message.answer("📚 إدارة الأسئلة:", reply_markup=ai_qa_keyboard())
 
 
 # ─── Articles folder ───
 
-@router.message(AdminFilter(), F.text == "📰 المقالات")
+@router.message(AdminFilter(), F.text == "المقالات")
 async def ai_articles_folder(message: Message) -> None:
     await message.answer("📰 إدارة المقالات:", reply_markup=ai_articles_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "➕ إضافة سؤال/جواب")
+@router.message(AdminFilter(), F.text == "إضافة سؤال/جواب")
 async def ai_add_qa_start(message: Message, state: FSMContext) -> None:
     await state.set_state(AIAdminState.waiting_question)
     await message.answer("✏️ أرسل السؤال:", reply_markup=cancel_keyboard())
@@ -583,7 +583,7 @@ async def ai_add_qa_answer(message: Message, state: FSMContext) -> None:
     await message.answer(f"✅ تم إضافة السؤال/جواب (رقم {qa.id}):\n\n📌 {q}\n💬 {a}", reply_markup=ai_admin_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "➖ حذف سؤال/جواب")
+@router.message(AdminFilter(), F.text == "حذف سؤال/جواب")
 async def ai_delete_qa_start(message: Message, state: FSMContext) -> None:
     qa_list = await get_all_qa()
     if not qa_list:
@@ -630,7 +630,7 @@ async def ai_delete_qa_confirm(message: Message, state: FSMContext) -> None:
     await message.answer(" | ".join(parts), reply_markup=ai_admin_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "📋 عرض الأسئلة")
+@router.message(AdminFilter(), F.text == "عرض الأسئلة")
 async def ai_view_qa(message: Message, state: FSMContext) -> None:
     qa_list = await get_all_qa()
     if not qa_list:
@@ -796,7 +796,7 @@ async def index_single_sheet_message(bot, msg_obj, folder_name: str, item_title:
     return art_title
 
 
-@router.message(AdminFilter(), F.text == "🔍 تحليل شيتات القناة للـ AI")
+@router.message(AdminFilter(), F.text == "تحليل شيتات القناة للـ AI")
 async def ai_analyze_channel_sheets(message: Message) -> None:
     status_msg = await message.answer("⏳ جاري فحص وتحليل الشيتات والملفات المربوطة من القنوات (وحذف مقالات الشيتات المحذوفة)...")
     try:
@@ -957,7 +957,7 @@ async def ai_analyze_channel_sheets(message: Message) -> None:
         await status_msg.edit_text(f"⚠️ حدث خطأ أثناء التحليل: {str(e)[:200]}", parse_mode=None)
 
 
-@router.message(AdminFilter(), F.text == "🔙 رجوع")
+@router.message(AdminFilter(), F.text == "رجوع")
 async def ai_back_to_admin(message: Message, state: FSMContext) -> None:
     await state.clear()
     from handlers.admin import admin_main_keyboard
@@ -1009,7 +1009,7 @@ async def ai_user_disagree(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.answer("تم العودة إلى القائمة الرئيسية.", reply_markup=main_keyboard())
 
 
-@router.message(AIState.waiting_for_question, F.text == "🔙 رجوع")
+@router.message(AIState.waiting_for_question, F.text == "رجوع")
 async def ai_user_back(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("🔝 القائمة الرئيسية", reply_markup=main_keyboard())
@@ -1083,8 +1083,8 @@ async def _ai_bg_question(message: Message, state: FSMContext) -> None:
 def _ai_notify_keyboard():
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     builder = InlineKeyboardBuilder()
-    builder.button(text="📨 إرسال للمشرفين", callback_data="ai_notify:yes")
-    builder.button(text="❌ لا ترسل", callback_data="ai_notify:no")
+    builder.button(text="إرسال للمشرفين", callback_data="ai_notify:yes")
+    builder.button(text="لا ترسل", callback_data="ai_notify:no")
     builder.adjust(1, 1)
     return builder.as_markup()
 
@@ -1656,7 +1656,7 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
 
 # ─── Admin: Smart unified analysis ───
 
-@router.message(AdminFilter(), F.text == "🧠 تحليل ذكي")
+@router.message(AdminFilter(), F.text == "تحليل ذكي")
 async def ai_smart_start(message: Message, state: FSMContext) -> None:
     await state.set_state(AIAdminState.smart_mode)
     await state.update_data(admin_history=[])
@@ -1782,7 +1782,7 @@ async def ai_admin_chat_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AIAdminState.admin_chat, AdminFilter(), F.text == "❌ إلغاء")
+@router.message(AIAdminState.admin_chat, AdminFilter(), F.text == "إلغاء")
 async def ai_admin_chat_exit(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("🔝 القائمة", reply_markup=ai_admin_keyboard())
@@ -2429,8 +2429,8 @@ async def _ai_admin_chat_message(message: Message, state: FSMContext) -> None:
             else:
                 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
                 kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="✅ تأكيد الإرسال", callback_data="broadcast:confirm"),
-                     InlineKeyboardButton(text="❌ إلغاء", callback_data="broadcast:cancel")]
+                    [InlineKeyboardButton(text="تأكيد الإرسال", callback_data="broadcast:confirm"),
+                     InlineKeyboardButton(text="إلغاء", callback_data="broadcast:cancel")]
                 ])
                 await state.update_data(broadcast_content={"type": "text", "text": arg})
                 await message.answer(
@@ -2462,8 +2462,8 @@ async def _ai_admin_chat_message(message: Message, state: FSMContext) -> None:
                     uname = target_user.full_name if target_user else str(target_uid)
                     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
                     kb = InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="✅ تأكيد الإرسال", callback_data=f"sendmsg:confirm:{target_uid}"),
-                         InlineKeyboardButton(text="❌ إلغاء", callback_data="sendmsg:cancel")]
+                        [InlineKeyboardButton(text="تأكيد الإرسال", callback_data=f"sendmsg:confirm:{target_uid}"),
+                         InlineKeyboardButton(text="إلغاء", callback_data="sendmsg:cancel")]
                     ])
                     await state.update_data(sendmsg_text=msg)
                     await message.answer(
@@ -2479,7 +2479,7 @@ async def _ai_admin_chat_message(message: Message, state: FSMContext) -> None:
 
 # ─── Admin: إضافة مقال/إعلان ───
 
-@router.message(AdminFilter(), F.text == "📰 إضافة مقال")
+@router.message(AdminFilter(), F.text == "إضافة مقال")
 async def ai_admin_article_title(message: Message, state: FSMContext) -> None:
     await state.set_state(AIAdminState.waiting_article_title)
     await message.answer(
@@ -2532,7 +2532,7 @@ async def ai_admin_article_save(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminFilter(), F.text == "📋 عرض المقالات")
+@router.message(AdminFilter(), F.text == "عرض المقالات")
 async def ai_admin_view_articles(message: Message, state: FSMContext) -> None:
     articles = await get_all_articles()
     if not articles:

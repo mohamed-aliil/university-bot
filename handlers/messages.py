@@ -195,7 +195,7 @@ async def contact_prompt(message: Message, state: FSMContext) -> None:
         await message.answer("القائمة الرئيسية", reply_markup=await admin_main_keyboard(user.id))
         return
     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ إلغاء", callback_data="cancel_contact")]])
+    cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="إلغاء", callback_data="cancel_contact")]])
     await state.set_state(ContactState.waiting_for_message)
     await message.answer(
         "✉️ نافذة التواصل المباشر مع إدارة القناة.\n\n"
@@ -231,7 +231,7 @@ async def handle_all_messages(message: Message, state: FSMContext) -> None:
     if await is_banned(user.id):
         return
 
-    if message.text and message.text.strip() in ("🔙 رجوع",):
+    if message.text and message.text.strip() in ("رجوع",):
         await state.clear()
         await message.answer("تم الرجوع.", reply_markup=main_keyboard())
         return
@@ -421,7 +421,7 @@ async def confirm_send_no(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(PendingUserMessage.waiting_confirmation)
 async def handle_during_confirmation(message: Message, state: FSMContext) -> None:
-    if message.text and message.text.strip() in ("🔙 رجوع", "/start"):
+    if message.text and message.text.strip() in ("رجوع", "/start"):
         await state.clear()
         user = message.from_user
         from handlers.start import _admin_kb

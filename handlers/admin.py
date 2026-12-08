@@ -432,13 +432,13 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
     reply_user_name = data["reply_user_name"]
 
     # Handle special buttons
-    if message.text == "✏️ رد مخصص":
+    if message.text == "رد مخصص":
         kb = await quick_reply_keyboard()
         await message.answer("✏️ اكتب ردك المخصص الآن:", reply_markup=cancel_keyboard())
         return
 
-    if message.text in ("❌ إلغاء", "🔙 رجوع", "/start") or (
-        message.text and message.text.startswith(("📩 الطلبات المرسلة", "📚 نَافِذَةُ المَوَادَ", "👥 الإدارة", "💬 التواصل", "⚙️ الإعدادات", "🤖 نَافِذَة الـ AI", "🔄 تحديث"))
+    if message.text in ("إلغاء", "رجوع", "/start") or (
+        message.text and message.text.startswith(("الطلبات المرسلة", "نَافِذَةُ المَوَادَ", "الإدارة", "التواصل", "الإعدادات", "نَافِذَة الـ AI", "تحديث"))
     ):
         # Release lock and re-notify other admins
         data2 = await state.get_data()
@@ -522,7 +522,7 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
             if len(clean_q) >= 4:
                 ai_save_kb = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
-                        text="🤖 حفظ السؤال والرد في ذاكرة الـ AI",
+                        text="حفظ السؤال والرد في ذاكرة الـ AI",
                         callback_data=f"save_reply_ai:{rlog.id}",
                     )
                 ]])
@@ -793,7 +793,7 @@ async def show_users_list(target, search: str = "") -> None:
 
 # ─── رجوع للقائمة الرئيسية ───
 
-@router.message(AdminFilter(), F.text == "🔙 رجوع")
+@router.message(AdminFilter(), F.text == "رجوع")
 async def back_to_main(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
     if cur and (cur.startswith("MState") or cur.startswith("EditContentState")):
@@ -882,7 +882,7 @@ async def unban_all_handler(message: Message) -> None:
 
 # ─── أزرار الكيبورد الرئيسي للمسؤول ───
 
-@router.message(SuperAdminFilter(), F.text == "📚 نَافِذَةُ المَوَادَ")
+@router.message(SuperAdminFilter(), F.text == "نَافِذَةُ المَوَادَ")
 async def panel_button(message: Message, state: FSMContext) -> None:
     try:
         from handlers.materials import materials_entry
@@ -892,7 +892,7 @@ async def panel_button(message: Message, state: FSMContext) -> None:
         await message.answer(f"❌ خطأ: {e}\n\n{traceback.format_exc()[:500]}")
 
 
-@router.message(SuperAdminFilter(), F.text == "⏹ إيقاف البوت")
+@router.message(SuperAdminFilter(), F.text == "إيقاف البوت")
 async def stop_bot_prompt(message: Message) -> None:
     from database.crud import is_bot_active
     if not is_bot_active():
@@ -904,7 +904,7 @@ async def stop_bot_prompt(message: Message) -> None:
     await message.answer("اختر نوع الإيقاف:", reply_markup=stop_choice_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "▶️ تشغيل البوت")
+@router.message(SuperAdminFilter(), F.text == "تشغيل البوت")
 async def start_bot_kb(message: Message) -> None:
     from database.crud import set_bot_active, is_bot_active
     if is_bot_active():
@@ -914,7 +914,7 @@ async def start_bot_kb(message: Message) -> None:
     await message.answer("✅ تم تشغيل البوت.", reply_markup=settings_keyboard(bot_active=True))
 
 
-@router.message(SuperAdminFilter(), F.text == "🔇 إيقاف صامت")
+@router.message(SuperAdminFilter(), F.text == "إيقاف صامت")
 async def stop_bot_silent(message: Message) -> None:
     from database.crud import set_bot_active, set_bot_stop_notify
     set_bot_active(False)
@@ -922,7 +922,7 @@ async def stop_bot_silent(message: Message) -> None:
     await message.answer("⛔ تم إيقاف البوت.", reply_markup=settings_keyboard(bot_active=False))
 
 
-@router.message(SuperAdminFilter(), F.text == "📢 إيقاف مع إعلام")
+@router.message(SuperAdminFilter(), F.text == "إيقاف مع إعلام")
 async def stop_bot_with_notify(message: Message) -> None:
     from database.crud import set_bot_active, set_bot_stop_notify
     set_bot_active(False)
@@ -933,7 +933,7 @@ async def stop_bot_with_notify(message: Message) -> None:
     )
 
 
-@router.message(AdminFilter(), F.text.startswith("📩 الطلبات المرسلة"))
+@router.message(AdminFilter(), F.text.startswith("الطلبات المرسلة"))
 async def messages_queue_button(message: Message, state: FSMContext) -> None:
     try:
         await show_next_unread(message, state)
@@ -954,13 +954,13 @@ async def messages_queue_button(message: Message, state: FSMContext) -> None:
             await message.answer(f"⚠️ خطأ: {e}", parse_mode=None)
 
 
-@router.message(SuperAdminFilter(), F.text == "👥 المشرفين")
+@router.message(SuperAdminFilter(), F.text == "المشرفين")
 async def admins_button(message: Message) -> None:
     await list_admins(message)
     await message.answer("👥 إدارة المشرفين:", reply_markup=admins_management_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "📋 المستخدمين")
+@router.message(SuperAdminFilter(), F.text == "المستخدمين")
 async def users_button(message: Message) -> None:
     try:
         from database.crud import get_all_users
@@ -972,7 +972,7 @@ async def users_button(message: Message) -> None:
     await message.answer("📋 إدارة المستخدمين:", reply_markup=users_management_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "🤖 الردود السريعة")
+@router.message(AdminFilter(), F.text == "الردود السريعة")
 async def replies_button(message: Message) -> None:
     await list_replies(message)
     if message.from_user.id in settings.admin_ids:
@@ -985,13 +985,13 @@ async def replies_button(message: Message) -> None:
             await message.answer("🔙 ارجع للخلف متى شئت.", reply_markup=await admin_main_keyboard(message.from_user.id))
 
 
-@router.message(SuperAdminFilter(), F.text == "👥 الإدارة")
+@router.message(SuperAdminFilter(), F.text == "الإدارة")
 async def admin_management_button(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("👥 اختر ما تريد:", reply_markup=admin_management_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "💬 التواصل")
+@router.message(AdminFilter(), F.text == "التواصل")
 async def communication_button(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("💬 اختر ما تريد:", reply_markup=communication_keyboard())
@@ -999,7 +999,7 @@ async def communication_button(message: Message, state: FSMContext) -> None:
 
 # ─── إدارة قوالب الأخبار ───
 
-@router.message(SuperAdminFilter(), F.text == "➕ إضافة قالب")
+@router.message(SuperAdminFilter(), F.text == "إضافة قالب")
 async def add_news_template_start(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
     if cur == AddNewsTemplateState.waiting_name.state:
@@ -1026,7 +1026,7 @@ async def add_news_template_save(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "➖ حذف قالب")
+@router.message(SuperAdminFilter(), F.text == "حذف قالب")
 async def remove_news_template_start(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
     if cur == RemoveNewsTemplateState.waiting_name.state:
@@ -1053,7 +1053,7 @@ async def remove_news_template_save(message: Message, state: FSMContext) -> None
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "📋 عرض القوالب")
+@router.message(SuperAdminFilter(), F.text == "عرض القوالب")
 async def show_news_templates(message: Message) -> None:
     templates = await load_templates()
     text = "📋 قوالب الأخبار:\n\n"
@@ -1064,7 +1064,7 @@ async def show_news_templates(message: Message) -> None:
 
 # ─── الأخبار ───
 
-@router.message(AdminFilter(), F.text == "📰 الأخبار")
+@router.message(AdminFilter(), F.text == "الأخبار")
 async def news_button(message: Message, state: FSMContext) -> None:
     from database.crud import get_news_channel_id
     ch = await get_news_channel_id()
@@ -1075,7 +1075,7 @@ async def news_button(message: Message, state: FSMContext) -> None:
     await message.answer("📰 اختر قالب الخبر:", reply_markup=await news_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "📝 خبر مباشر")
+@router.message(AdminFilter(), F.text == "خبر مباشر")
 async def quick_news_start(message: Message, state: FSMContext) -> None:
     await message.answer("✏️ أرسل محتوى الخبر مباشرة:", reply_markup=cancel_keyboard())
     await state.set_state(QuickNewsState.waiting_content)
@@ -1168,13 +1168,13 @@ async def news_content_sent(message: Message, state: FSMContext) -> None:
 
 # ─── تخصيص قوالب الأخبار ───
 
-@router.message(SuperAdminFilter(), F.text == "📡 القنوات والأخبار")
+@router.message(SuperAdminFilter(), F.text == "القنوات والأخبار")
 async def channels_menu_admin(message: Message, state: FSMContext) -> None:
     from handlers.channels import channels_menu
     await channels_menu(message, state)
 
 
-@router.message(SuperAdminFilter(), F.text == "🗑 آخر الأخبار")
+@router.message(SuperAdminFilter(), F.text == "آخر الأخبار")
 async def delete_news_list(message: Message, state: FSMContext) -> None:
     from database.crud import get_recent_sent_news
     news_list = await get_recent_sent_news(limit=10)
@@ -1199,8 +1199,8 @@ async def delete_news_confirm(callback: CallbackQuery, state: FSMContext) -> Non
         await callback.answer("❌ الخبر غير موجود.", show_alert=True)
         return
     confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ تأكيد الحذف", callback_data=f"confirm_delnews:{news_id}"),
-         InlineKeyboardButton(text="❌ إلغاء", callback_data="cancel_delnews")]
+        [InlineKeyboardButton(text="تأكيد الحذف", callback_data=f"confirm_delnews:{news_id}"),
+         InlineKeyboardButton(text="إلغاء", callback_data="cancel_delnews")]
     ])
     await callback.message.edit_text(
         f"🗑 هل أنت متأكد من حذف هذا الخبر من القناة؟\n\n{news.template or ''}: {news.content or ''}",
@@ -1241,14 +1241,14 @@ async def delete_news_cancel(callback: CallbackQuery, state: FSMContext) -> None
 
 # ─── إدارة قناة الأخبار ───
 
-@router.message(SuperAdminFilter(), F.text == "📡 قناة الأخبار")
+@router.message(SuperAdminFilter(), F.text == "قناة الأخبار")
 async def news_channel_menu(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.update_data(in_news_channel=True)
     await message.answer("📡 إدارة قناة الأخبار:", reply_markup=news_channel_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "➕ تعيين قناة الأخبار")
+@router.message(SuperAdminFilter(), F.text == "تعيين قناة الأخبار")
 async def set_news_channel_start(message: Message, state: FSMContext) -> None:
     await state.set_state(NewsChannelState.waiting_channel)
     await message.answer(
@@ -1257,14 +1257,14 @@ async def set_news_channel_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(SuperAdminFilter(), F.text == "🗑 إزالة قناة الأخبار")
+@router.message(SuperAdminFilter(), F.text == "إزالة قناة الأخبار")
 async def delete_news_channel(message: Message) -> None:
     from database.crud import delete_news_channel_id
     await delete_news_channel_id()
     await message.answer("✅ تم إزالة قناة الأخبار.", reply_markup=news_channel_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "📋 عرض قناة الأخبار")
+@router.message(SuperAdminFilter(), F.text == "عرض قناة الأخبار")
 async def view_news_channel(message: Message) -> None:
     from database.crud import get_news_channel_id
     ch = await get_news_channel_id()
@@ -1292,28 +1292,28 @@ async def set_news_channel_save(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "⚙️ الإعدادات")
+@router.message(SuperAdminFilter(), F.text == "الإعدادات")
 async def settings_button(message: Message) -> None:
     from database.crud import is_bot_active
     bot_active = is_bot_active()
     await message.answer("⚙️ الإعدادات", reply_markup=settings_keyboard(bot_active=bot_active))
 
 
-@router.message(SuperAdminFilter(), F.text == "⚙️ إعدادات البوت")
+@router.message(SuperAdminFilter(), F.text == "إعدادات البوت")
 async def bot_controls_button(message: Message) -> None:
     from database.crud import is_bot_active
     bot_active = is_bot_active()
     await message.answer("⚙️ إعدادات البوت", reply_markup=bot_controls_keyboard(bot_active=bot_active))
 
 
-@router.message(AdminFilter(), F.text == "🔄 تحديث")
+@router.message(AdminFilter(), F.text == "تحديث")
 async def refresh_button(message: Message) -> None:
     await message.answer("✅ تم التحديث", reply_markup=await admin_main_keyboard(message.from_user.id))
 
 
 # ─── أزرار القوائم الفرعية (ReplyKeyboard) ───
 
-@router.message(PermissionFilter("can_manage"), F.text == "📩 إرسال رسالة")
+@router.message(PermissionFilter("can_manage"), F.text == "إرسال رسالة")
 async def sendmsg_from_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(SendMsgState.waiting_for_id)
     await message.answer(
@@ -1325,7 +1325,7 @@ async def sendmsg_from_kb(message: Message, state: FSMContext) -> None:
 
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "📋 السجلات")
+@router.message(PermissionFilter("can_view_logs"), F.text == "السجلات")
 async def logs_prompt(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
@@ -1334,7 +1334,7 @@ async def logs_prompt(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "📦 سجلات المواد")
+@router.message(PermissionFilter("can_view_logs"), F.text == "سجلات المواد")
 async def logs_materials_start(message: Message, state: FSMContext) -> None:
     await state.set_state(LogsState.waiting_for_id)
     await state.update_data(log_type="materials")
@@ -1344,7 +1344,7 @@ async def logs_materials_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "💬 سجلات الطلبات")
+@router.message(PermissionFilter("can_view_logs"), F.text == "سجلات الطلبات")
 async def logs_messages_start(message: Message, state: FSMContext) -> None:
     await state.set_state(LogsState.waiting_for_id)
     await state.update_data(log_type="messages")
@@ -1354,7 +1354,7 @@ async def logs_messages_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "📋 سجلات المستخدمين")
+@router.message(PermissionFilter("can_view_logs"), F.text == "سجلات المستخدمين")
 async def logs_users(message: Message, state: FSMContext) -> None:
     await state.clear()
     from database.crud import get_all_user_messages, get_all_users
@@ -1430,7 +1430,7 @@ async def logs_users(message: Message, state: FSMContext) -> None:
             await message.answer(chunk, reply_markup=logs_type_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "🤖 إعدادات AI")
+@router.message(SuperAdminFilter(), F.text == "إعدادات AI")
 async def ai_settings_panel(message: Message) -> None:
     active = is_ai_active()
     hidden = is_ai_hidden()
@@ -1442,7 +1442,7 @@ async def ai_settings_panel(message: Message) -> None:
     )
 
 
-@router.message(SuperAdminFilter(), F.text.in_(["⏹ إيقاف AI", "▶️ تشغيل AI"]))
+@router.message(SuperAdminFilter(), F.text.in_(["إيقاف AI", "تشغيل AI"]))
 async def ai_toggle(message: Message) -> None:
     from database.crud import is_ai_active
     if is_ai_active():
@@ -1452,20 +1452,20 @@ async def ai_toggle(message: Message) -> None:
         await message.answer("🟢 تم تشغيل AI.", reply_markup=ai_settings_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "📢 إيقاف AI مع إعلام")
+@router.message(SuperAdminFilter(), F.text == "إيقاف AI مع إعلام")
 async def ai_stop_with_notify(message: Message) -> None:
     set_ai_active(False)
     await message.answer("🔴 تم إيقاف AI مع إعلام.", reply_markup=ai_settings_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "🔇 إيقاف AI صامت")
+@router.message(SuperAdminFilter(), F.text == "إيقاف AI صامت")
 async def ai_stop_silent(message: Message) -> None:
     from database.crud import set_ai_silent
     set_ai_silent()
     await message.answer("🔴 تم إيقاف AI بصمت.", reply_markup=ai_settings_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text.in_(["🙈 إخفاء الزر", "👁 إظهار الزر"]))
+@router.message(SuperAdminFilter(), F.text.in_(["إخفاء الزر", "إظهار الزر"]))
 async def ai_toggle_visibility(message: Message) -> None:
     hidden = is_ai_hidden()
     if hidden:
@@ -1476,7 +1476,7 @@ async def ai_toggle_visibility(message: Message) -> None:
         await message.answer("🙈 تم إخفاء زر نَافِذَة الـ AI من المستخدمين.", reply_markup=ai_settings_keyboard())
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text.in_(["📋 سجل الأخطاء", "تحديث الأخطاء"]))
+@router.message(PermissionFilter("can_view_logs"), F.text.in_(["سجل الأخطاء", "تحديث الأخطاء"]))
 async def errors_log_button(message: Message, state: FSMContext) -> None:
     from database.crud import get_errors_db
     from keyboards.reply import errors_view_keyboard
@@ -1500,7 +1500,7 @@ async def errors_log_button(message: Message, state: FSMContext) -> None:
             )
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "📋 سجل AI")
+@router.message(PermissionFilter("can_view_logs"), F.text == "سجل AI")
 async def ai_log_button(message: Message) -> None:
     from database.crud import get_ai_log
     from handlers.ai import safe_send
@@ -1517,7 +1517,7 @@ async def clear_errors_button(message: Message) -> None:
     await message.answer("تم حذف جميع سجلات الأخطاء.", reply_markup=errors_view_keyboard())
 
 
-@router.message(SuperAdminFilter(), F.text == "🧹 تنظيف قاعدة البيانات")
+@router.message(SuperAdminFilter(), F.text == "تنظيف قاعدة البيانات")
 async def cleanup_db_prompt(message: Message) -> None:
     stats = await get_db_table_stats()
     total_bytes = stats["db_total_bytes"]
@@ -1579,7 +1579,7 @@ async def cancel_cleanup_cb(callback: CallbackQuery) -> None:
     await callback.message.edit_text("❌ تم إلغاء التنظيف.")
 
 
-@router.message(SuperAdminFilter(), F.text == "🔄 تحديث البوت")
+@router.message(SuperAdminFilter(), F.text == "تحديث البوت")
 async def restart_bot_kb(message: Message) -> None:
     await message.answer("♻️ جاري إعادة تشغيل البوت...")
     import subprocess, sys, os
@@ -1590,7 +1590,7 @@ async def restart_bot_kb(message: Message) -> None:
     os._exit(0)
 
 
-@router.message(SuperAdminFilter(), F.text == "➕ إضافة مشرف")
+@router.message(SuperAdminFilter(), F.text == "إضافة مشرف")
 async def add_admin_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(AddAdminState.waiting_for_id)
     await message.answer(
@@ -1599,7 +1599,7 @@ async def add_admin_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(SuperAdminFilter(), F.text == "➖ إزالة مشرف")
+@router.message(SuperAdminFilter(), F.text == "إزالة مشرف")
 async def remove_admin_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(RemoveAdminState.waiting_for_id)
     await message.answer(
@@ -1608,7 +1608,7 @@ async def remove_admin_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(SuperAdminFilter(), F.text == "🔑 تعديل الصلاحيات")
+@router.message(SuperAdminFilter(), F.text == "تعديل الصلاحيات")
 async def edit_permissions_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(EditPermsState.waiting_for_id)
     await message.answer(
@@ -1641,12 +1641,12 @@ async def edit_permissions_show(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminFilter(), F.text == "📊 الإحصائيات")
+@router.message(AdminFilter(), F.text == "الإحصائيات")
 async def stats_kb(message: Message) -> None:
     await show_stats(message)
 
 
-@router.message(PermissionFilter("can_ban"), F.text == "🔒 حظر مستخدم")
+@router.message(PermissionFilter("can_ban"), F.text == "حظر مستخدم")
 async def ban_user_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(BanUserState.waiting_for_id)
     await message.answer(
@@ -1655,7 +1655,7 @@ async def ban_user_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_ban"), F.text == "🔓 إلغاء حظر")
+@router.message(PermissionFilter("can_ban"), F.text == "إلغاء حظر")
 async def unban_user_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(UnbanUserState.waiting_for_id)
     await message.answer(
@@ -1664,13 +1664,13 @@ async def unban_user_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_ban"), F.text == "🔄 إلغاء حظر الجميع")
+@router.message(PermissionFilter("can_ban"), F.text == "إلغاء حظر الجميع")
 async def unban_all_kb(message: Message) -> None:
     count = await unban_all_users()
     await message.answer(f"✅ تم إلغاء حظر {count} مستخدمين.")
 
 
-@router.message(PermissionFilter("can_ban"), F.text == "🔍 بحث عن مستخدم")
+@router.message(PermissionFilter("can_ban"), F.text == "بحث عن مستخدم")
 async def search_user_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(UserSearchState.waiting_for_query)
     await message.answer(
@@ -1688,7 +1688,7 @@ async def search_user_show(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
-@router.message(PermissionFilter("can_manage"), F.text == "➕ إضافة رد")
+@router.message(PermissionFilter("can_manage"), F.text == "إضافة رد")
 async def add_reply_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(AddReplyState.waiting_for_trigger)
     await message.answer(
@@ -1697,7 +1697,7 @@ async def add_reply_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(PermissionFilter("can_manage"), F.text == "➖ حذف رد")
+@router.message(PermissionFilter("can_manage"), F.text == "حذف رد")
 async def remove_reply_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(RemoveReplyState.waiting_for_id)
     await message.answer(
@@ -1706,7 +1706,7 @@ async def remove_reply_kb(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(AdminFilter(), F.text == "📋 عرض الردود")
+@router.message(AdminFilter(), F.text == "عرض الردود")
 async def show_replies_kb(message: Message) -> None:
     await list_replies(message)
 
@@ -2019,7 +2019,7 @@ async def _run_broadcast_bg(bot, admin_chat_id: int, admin_id: int, from_chat: i
     )
 
 
-@router.message(PermissionFilter("can_manage"), F.text == "📢 إرسال للكل")
+@router.message(PermissionFilter("can_manage"), F.text == "إرسال للكل")
 async def broadcast_start(message: Message, state: FSMContext) -> None:
     _clear_broadcast_buffer(message.from_user.id)
     await state.set_state(BroadcastState.waiting_for_msg)
@@ -2034,7 +2034,7 @@ async def broadcast_start(message: Message, state: FSMContext) -> None:
 @router.message(BroadcastState.waiting_for_msg, PermissionFilter("can_manage"))
 async def broadcast_preview(message: Message, state: FSMContext) -> None:
     uid = message.from_user.id
-    if message.text and message.text.strip() in ("رجوع", "🔙 رجوع"):
+    if message.text and message.text.strip() in ("رجوع", "رجوع"):
         _clear_broadcast_buffer(uid)
         await state.clear()
         await message.answer("تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(uid))
@@ -2294,7 +2294,7 @@ async def show_next_unread(target, state: FSMContext) -> None:
     await bot.send_message(chat_id=chat_id, text=".", reply_markup=reply_kb)
 
 
-@router.message(ReviewState.browsing, F.text == "⬅️ السابق")
+@router.message(ReviewState.browsing, F.text == "السابق")
 async def review_prev(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     current_idx = data.get("queue_index", 0)
@@ -2304,7 +2304,7 @@ async def review_prev(message: Message, state: FSMContext) -> None:
     await show_next_unread(message, state)
 
 
-@router.message(ReviewState.browsing, F.text == "➡️ التالي")
+@router.message(ReviewState.browsing, F.text == "التالي")
 async def review_next(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     current_idx = data.get("queue_index", 0)
@@ -2313,13 +2313,13 @@ async def review_next(message: Message, state: FSMContext) -> None:
     await show_next_unread(message, state)
 
 
-@router.message(ReviewState.browsing, F.text == "🔙 رجوع")
+@router.message(ReviewState.browsing, F.text == "رجوع")
 async def review_back(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("🔝 القائمة الرئيسية", reply_markup=await admin_main_keyboard(message.from_user.id))
 
 
-@router.message(ReviewState.browsing, F.text.in_(["🔇 إيقاف الإشعارات", "🔔 تشغيل الإشعارات"]))
+@router.message(ReviewState.browsing, F.text.in_(["إيقاف الإشعارات", "تشغيل الإشعارات"]))
 async def review_mute(message: Message, state: FSMContext) -> None:
     admin_id = message.from_user.id
     from handlers.messages import _muted_admins

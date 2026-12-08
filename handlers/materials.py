@@ -35,9 +35,9 @@ LINK_REGEX = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(\d+)")
 def content_edit_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="✏️ تغيير الاسم"), KeyboardButton(text="➕ إضافة رابط")],
-            [KeyboardButton(text="➖ حذف رابط"), KeyboardButton(text="🗑 حذف المحتوى")],
-            [KeyboardButton(text="🔙 رجوع")],
+            [KeyboardButton(text="تغيير الاسم"), KeyboardButton(text="إضافة رابط")],
+            [KeyboardButton(text="حذف رابط"), KeyboardButton(text="حذف المحتوى")],
+            [KeyboardButton(text="رجوع")],
         ],
         resize_keyboard=True,
     )
@@ -79,8 +79,8 @@ def build_kb(folders: list, items: list) -> ReplyKeyboardMarkup:
             row = []
     if row:
         kb.append(row)
-    kb.append([KeyboardButton(text="➕ إضافة مجلد"), KeyboardButton(text="📄 إضافة محتوى")])
-    kb.append([KeyboardButton(text="➖ حذف"), KeyboardButton(text="🔙 رجوع")])
+    kb.append([KeyboardButton(text="إضافة مجلد"), KeyboardButton(text="إضافة محتوى")])
+    kb.append([KeyboardButton(text="حذف"), KeyboardButton(text="رجوع")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
@@ -103,7 +103,7 @@ def student_kb(folders: list, items: list) -> ReplyKeyboardMarkup:
             row = []
     if row:
         kb.append(row)
-    kb.append([KeyboardButton(text="🔙 رجوع")])
+    kb.append([KeyboardButton(text="رجوع")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
@@ -118,8 +118,8 @@ async def render_admin(message: Message, folder_id: int = None) -> None:
         if items:
             msg += "📄 المحتوى:\n" + "\n".join(f"  • {i.title or 'بدون عنوان'}" for i in items)
         rename_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✏️ تعديل الاسم", callback_data=f"rename_folder:{folder_id}"),
-             InlineKeyboardButton(text="📝 تعديل الرد", callback_data=f"edit_folder_reply:{folder_id}")],
+            [InlineKeyboardButton(text="تعديل الاسم", callback_data=f"rename_folder:{folder_id}"),
+             InlineKeyboardButton(text="تعديل الرد", callback_data=f"edit_folder_reply:{folder_id}")],
         ])
         await message.answer(msg, reply_markup=rename_kb, parse_mode=None)
         await message.answer("─" * 5, reply_markup=build_kb(folders, items), parse_mode=None)
@@ -127,29 +127,29 @@ async def render_admin(message: Message, folder_id: int = None) -> None:
         await message.answer("📚 المواد:", reply_markup=build_kb(folders, []))
 
 
-@router.message(AdminFilter(), F.text == "📚 إعدادات المواد")
+@router.message(AdminFilter(), F.text == "إعدادات المواد")
 async def materials_settings(message: Message) -> None:
     from keyboards.reply import materials_settings_keyboard
     await message.answer("📚 إعدادات المواد:", reply_markup=materials_settings_keyboard())
 
 
-@router.message(AdminFilter(), F.text.in_(["▶️ تشغيل المواد", "⏹ إيقاف المواد"]))
+@router.message(AdminFilter(), F.text.in_(["تشغيل المواد", "إيقاف المواد"]))
 async def toggle_materials(message: Message) -> None:
     from database.crud import set_materials_active
     from keyboards.reply import materials_settings_keyboard
-    new_state = "▶️ تشغيل المواد" in message.text
+    new_state = "تشغيل المواد" in message.text
     set_materials_active(new_state)
     await message.answer("✅ تم تشغيل نظام المواد" if new_state else "✅ تم إيقاف نظام المواد", reply_markup=materials_settings_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "📚 نَافِذَةُ المَوَادَ")
+@router.message(AdminFilter(), F.text == "نَافِذَةُ المَوَادَ")
 async def materials_entry(message: Message, state: FSMContext) -> None:
     await state.set_state(MState.browsing)
     await state.update_data(folder_id=None)
     await render_admin(message)
 
 
-@router.message(AdminFilter(), F.text == "➕ إضافة مجلد")
+@router.message(MState.browsing, AdminFilter(), F.text == "إضافة مجلد")
 async def add_folder_prompt(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(parent_id=data.get("folder_id"))
@@ -172,7 +172,7 @@ async def add_folder_done(message: Message, state: FSMContext) -> None:
     await render_admin(message, data.get("parent_id"))
 
 
-@router.message(AdminFilter(), F.text == "📄 إضافة محتوى")
+@router.message(MState.browsing, AdminFilter(), F.text == "إضافة محتوى")
 async def add_item_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     if not fid:
@@ -199,7 +199,7 @@ async def add_item_title_save(message: Message, state: FSMContext) -> None:
 
 # ─── Delete by name ───
 
-@router.message(AdminFilter(), F.text == "➖ حذف")
+@router.message(MState.browsing, AdminFilter(), F.text == "حذف")
 async def delete_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     folders, items, _ = await _tree_view(fid)
@@ -266,19 +266,19 @@ async def admin_navigate(message: Message, state: FSMContext) -> None:
         await state.update_data(edit_item_id=item.id, edit_item_title=item.title, folder_id=pid)
         await state.set_state(MState.edit_menu)
         await message.answer(header, reply_markup=content_edit_kb())
-    elif text == "🔙 رجوع":
+    elif text == "رجوع":
         await handle_back(message, state)
     else:
         user_obj = message.from_user
         if user_obj.id in settings.admin_ids or await is_admin_user(user_obj.id):
-            admin_buttons = ("📩 الطلبات المرسلة", "👥 الإدارة", "💬 التواصل", "⚙️ الإعدادات",
-                            "🤖 نَافِذَة الـ AI", "🔄 تحديث", "نَافِذَة الـ AI")
+            admin_buttons = ("الطلبات المرسلة", "الإدارة", "التواصل", "الإعدادات",
+                            "نَافِذَة الـ AI", "تحديث", "نَافِذَةُ الكُوِيزَات")
             if any(text.startswith(b) for b in admin_buttons):
                 await state.clear()
                 if text == "نَافِذَة الـ AI":
                     from handlers.ai import ai_user_start
                     await ai_user_start(message, state)
-                elif text.startswith("📩 الطلبات المرسلة"):
+                elif text.startswith("الطلبات المرسلة"):
                     from handlers.admin import show_next_unread
                     try:
                         await show_next_unread(message, state)
@@ -330,7 +330,7 @@ async def edit_folder_reply_save(message: Message, state: FSMContext) -> None:
         await render_admin(message)
         return
     text = message.text.strip()
-    if text == "🔙 رجوع":
+    if text == "رجوع":
         await state.set_state(MState.browsing)
         await render_admin(message, folder_id)
         return
@@ -508,7 +508,7 @@ async def forward_item(user_id: int, item_id: int, bot) -> None:
 # ─── Edit content (ReplyKeyboard with inline cancel) ───
 
 def cancel_inline_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ إلغاء", callback_data="edit:cancel")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="إلغاء", callback_data="edit:cancel")]])
 
 
 async def _extract_and_save_forwarded_message(message: Message, item_id: int) -> bool:
@@ -586,18 +586,18 @@ async def edit_menu_handler(message: Message, state: FSMContext) -> None:
         return
     text = (message.text or message.caption or "").strip()
 
-    if text == "✏️ تغيير الاسم":
+    if text == "تغيير الاسم":
         await state.set_state(EditContentState.edit_title)
         await message.answer("✏️ أرسل الاسم الجديد:", reply_markup=cancel_inline_kb())
 
-    elif text == "➕ إضافة رابط":
+    elif text == "إضافة رابط":
         await state.set_state(EditContentState.add_link)
         await message.answer(
             "🔗 أرسل رابط المنشور (أو قم بتحويل المنشور / الاستبيان / الملف مباشرة من القناة إلى هنا):",
             reply_markup=cancel_inline_kb(),
         )
 
-    elif text == "➖ حذف رابط":
+    elif text == "حذف رابط":
         links = await get_content_links(item_id)
         if not links:
             await message.answer("❌ لا توجد روابط للحذف.", reply_markup=content_edit_kb())
@@ -609,16 +609,16 @@ async def edit_menu_handler(message: Message, state: FSMContext) -> None:
         await state.set_state(EditContentState.delete_link)
         await message.answer(t, reply_markup=cancel_inline_kb())
 
-    elif text == "🗑 حذف المحتوى":
+    elif text == "حذف المحتوى":
         item = await get_content_item(item_id)
         name = item.title if item else "المحتوى"
         confirm_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ نعم، احذف", callback_data=f"confirm_delete_item:{item_id}"),
-             InlineKeyboardButton(text="❌ إلغاء", callback_data="edit:cancel")]
+            [InlineKeyboardButton(text="نعم، احذف", callback_data=f"confirm_delete_item:{item_id}"),
+             InlineKeyboardButton(text="إلغاء", callback_data="edit:cancel")]
         ])
         await message.answer(f"🗑 هل أنت متأكد من حذف «{name}»؟", reply_markup=confirm_kb)
 
-    elif text == "🔙 رجوع":
+    elif text == "رجوع":
         await state.set_state(MState.browsing)
         await render_admin(message, data.get("folder_id"))
 
@@ -659,7 +659,7 @@ async def edit_title_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
     new_title = (message.text or "").strip()
-    if new_title == "🔙 رجوع":
+    if new_title in ("رجوع", "🔙 رجوع"):
         await state.set_state(MState.edit_menu)
         await message.answer("🔙 تم الإلغاء.", reply_markup=content_edit_kb())
         return
@@ -679,7 +679,7 @@ async def edit_addlink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
     text = (message.text or message.caption or "").strip()
-    if text == "🔙 رجوع":
+    if text == "رجوع":
         await state.set_state(MState.edit_menu)
         await message.answer("🔙 تم الإلغاء.", reply_markup=content_edit_kb())
         return
@@ -752,7 +752,7 @@ async def edit_dellink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
     text = message.text.strip()
-    if text == "🔙 رجوع":
+    if text == "رجوع":
         await state.set_state(MState.edit_menu)
         await message.answer("🔙 تم الإلغاء.", reply_markup=content_edit_kb())
         return
@@ -828,7 +828,7 @@ async def student_browse(message: Message, state: FSMContext) -> None:
     await message.answer("نَافِذَةُ المَوَادَ:", reply_markup=student_kb(folders, []))
 
 
-@router.message(SState.browsing, F.text == "🔙 رجوع")
+@router.message(SState.browsing, F.text == "رجوع")
 async def student_back(message: Message, state: FSMContext) -> None:
     try:
         data = await state.get_data()
@@ -926,7 +926,7 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
             return
         from keyboards.reply import main_keyboard
         from handlers.messages import ContactState
-        if text in ("نَافِذَة التَّوَاصُل", "نَافِذَةُ المَوَادَ", "نَافِذَةُ الكُوِيزَات", "💬 التواصل", "⚙️ الإعدادات", "📩 الطلبات المرسلة", "نَافِذَة الـ AI"):
+        if text in ("نَافِذَة التَّوَاصُل", "نَافِذَةُ المَوَادَ", "نَافِذَةُ الكُوِيزَات", "التواصل", "الإعدادات", "الطلبات المرسلة", "نَافِذَة الـ AI"):
             await state.clear()
             if text == "نَافِذَةُ الكُوِيزَات":
                 from handlers.quiz import quiz_student_entry

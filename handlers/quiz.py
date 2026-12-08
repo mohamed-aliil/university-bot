@@ -92,7 +92,7 @@ _BRAND_PLACE_LABELS = {
     "explanation": "داخل الشرح",
     "both": "السؤال والشرح",
 }
-_BACK_TEXTS = ("رجوع", "🔙 رجوع")
+_BACK_TEXTS = ("رجوع", "رجوع")
 
 
 async def _get_bot_username(bot: Bot) -> str:
