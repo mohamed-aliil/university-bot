@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import html as html_mod
 import re
@@ -1475,16 +1476,28 @@ async def ai_toggle_visibility(message: Message) -> None:
         await message.answer("🙈 تم إخفاء زر نَافِذَة الـ AI من المستخدمين.", reply_markup=ai_settings_keyboard())
 
 
-@router.message(PermissionFilter("can_view_logs"), F.text == "📋 سجل الأخطاء")
+@router.message(PermissionFilter("can_view_logs"), F.text.in_(["📋 سجل الأخطاء", "تحديث الأخطاء"]))
 async def errors_log_button(message: Message, state: FSMContext) -> None:
     from database.crud import get_errors_db
     from keyboards.reply import errors_view_keyboard
     errors = await get_errors_db(15)
     await state.update_data(in_errors_view=True)
-    await message.answer(
-        f"📋 آخر الأخطاء:\n\n<code>{html_mod.escape(errors)}</code>",
-        reply_markup=errors_view_keyboard(),
-    )
+    escaped = html_mod.escape(errors or "لا توجد أخطاء مسجلة.")
+    chunk_size = 3800
+    if len(escaped) <= chunk_size:
+        await message.answer(
+            f"<b>سجل الأخطاء:</b>\n\n<code>{escaped}</code>",
+            reply_markup=errors_view_keyboard(),
+        )
+    else:
+        chunks = [escaped[i:i + chunk_size] for i in range(0, len(escaped), chunk_size)]
+        for idx, ch in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            header = f"<b>سجل الأخطاء ({idx + 1}/{len(chunks)}):</b>\n\n" if idx == 0 else ""
+            await message.answer(
+                f"{header}<code>{ch}</code>",
+                reply_markup=errors_view_keyboard() if is_last else None,
+            )
 
 
 @router.message(PermissionFilter("can_view_logs"), F.text == "📋 سجل AI")
@@ -1495,13 +1508,13 @@ async def ai_log_button(message: Message) -> None:
     await safe_send(message, f"📋 سجل AI (جميع السجلات):\n\n{log}")
 
 
-@router.message(SuperAdminFilter(), F.text == "🗑 حذف السجلات")
+@router.message(PermissionFilter("can_view_logs"), F.text.in_(["حذف الأخطاء", "🗑 حذف الأخطاء", "🗑 حذف السجلات"]))
 async def clear_errors_button(message: Message) -> None:
     from database.crud import clear_errors, clear_errors_db
     clear_errors()
     await clear_errors_db()
     from keyboards.reply import errors_view_keyboard
-    await message.answer("✅ تم حذف جميع سجلات الأخطاء.", reply_markup=errors_view_keyboard())
+    await message.answer("تم حذف جميع سجلات الأخطاء.", reply_markup=errors_view_keyboard())
 
 
 @router.message(SuperAdminFilter(), F.text == "🧹 تنظيف قاعدة البيانات")
@@ -1919,82 +1932,187 @@ async def sendmsg_send(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
+_BROADCAST_BUFFERS: dict[int, dict] = {}
+
+
+def _clear_broadcast_buffer(user_id: int) -> None:
+    buf = _BROADCAST_BUFFERS.pop(user_id, None)
+    if buf and buf.get("task") and not buf["task"].done():
+        buf["task"].cancel()
+
+
+async def _send_broadcast_preview(bot, chat_id: int, user_id: int) -> None:
+    buf = _BROADCAST_BUFFERS.get(user_id)
+    if not buf or not buf.get("msg_ids"):
+        return
+
+    from_chat = buf["from_chat"]
+    msg_ids = sorted(set(buf["msg_ids"]))
+    buf["msg_ids"] = msg_ids
+
+    # Remove previous confirmation prompt if user added more files/messages
+    old_prompt_id = buf.get("prompt_msg_id")
+    if old_prompt_id:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=old_prompt_id)
+        except Exception:
+            pass
+
+    await bot.send_message(chat_id=chat_id, text="<b>معاينة حقيقية لما سيصل لكل المستخدمين:</b>")
+    try:
+        if len(msg_ids) == 1:
+            await bot.copy_message(chat_id=chat_id, from_chat_id=from_chat, message_id=msg_ids[0])
+        else:
+            # Telegram copy_messages preserves albums (multiple photos/files) and exact captions/formatting
+            for i in range(0, len(msg_ids), 100):
+                await bot.copy_messages(chat_id=chat_id, from_chat_id=from_chat, message_ids=msg_ids[i:i + 100])
+    except Exception as e:
+        logger.warning("Broadcast real preview failed: %s", e)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=f"تأكيد الإرسال ({len(msg_ids)})", callback_data="broadcast:confirm"),
+            InlineKeyboardButton(text="مسح القائمة", callback_data="broadcast:clear"),
+        ],
+        [InlineKeyboardButton(text="إلغاء", callback_data="broadcast:cancel")],
+    ])
+    prompt_msg = await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"جاهز للإرسال ({len(msg_ids)} رسالة/ملف).\n"
+            "يمكنك إرسال صور أو ملفات إضافية الآن لتُضاف لنفس الإرسال، أو اضغط تأكيد الإرسال."
+        ),
+        reply_markup=kb,
+    )
+    buf["prompt_msg_id"] = prompt_msg.message_id
+
+
+async def _run_broadcast_bg(bot, admin_chat_id: int, admin_id: int, from_chat: int, msg_ids: list[int]) -> None:
+    from database.crud import get_all_users
+    users = await get_all_users()
+    sent = 0
+    failed = 0
+    status_msg = await bot.send_message(
+        chat_id=admin_chat_id,
+        text=f"جاري إرسال ({len(msg_ids)} رسالة/ملف) إلى {len(users)} مستخدم...",
+    )
+    for u in users:
+        try:
+            if len(msg_ids) == 1:
+                await bot.copy_message(chat_id=u.user_id, from_chat_id=from_chat, message_id=msg_ids[0])
+            else:
+                for i in range(0, len(msg_ids), 100):
+                    await bot.copy_messages(chat_id=u.user_id, from_chat_id=from_chat, message_ids=msg_ids[i:i + 100])
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.04)
+
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+    await bot.send_message(
+        chat_id=admin_chat_id,
+        text=f"تم الإرسال بنجاح.\nنجح: {sent}\nفشل: {failed}",
+        reply_markup=await admin_main_keyboard(admin_id),
+    )
+
+
 @router.message(PermissionFilter("can_manage"), F.text == "📢 إرسال للكل")
 async def broadcast_start(message: Message, state: FSMContext) -> None:
+    _clear_broadcast_buffer(message.from_user.id)
     await state.set_state(BroadcastState.waiting_for_msg)
     await message.answer(
-        "📢 أرسل الرسالة التي تريد إرسالها لكل المستخدمين:\n"
-        "(نص، صورة، فيديو، ملف...)",
+        "أرسل الرسالة أو الصور أو الملفات التي تريد إرسالها لكل المستخدمين:\n"
+        "- يمكنك إرسال نص، صورة، فيديو، ملف، أو عدة صور وملفات معاً (ألبوم أو رسائل متتالية).\n"
+        "- ستظهر لك معاينة حقيقية مطابقة قبل التأكيد.",
         reply_markup=cancel_keyboard(),
     )
 
 
 @router.message(BroadcastState.waiting_for_msg, PermissionFilter("can_manage"))
 async def broadcast_preview(message: Message, state: FSMContext) -> None:
-    preview_text = message.text or message.caption or "📢 وسائط"
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ تأكيد الإرسال", callback_data="broadcast:confirm"),
-         InlineKeyboardButton(text="❌ إلغاء", callback_data="broadcast:cancel")]
-    ])
-    await state.update_data(
-        broadcast_from_chat=message.chat.id,
-        broadcast_message_id=message.message_id,
-        broadcast_preview=preview_text[:200],
-    )
-    await message.answer(
-        f"📢 معاينة الرسالة:\n\n{preview_text[:200]}\n\nهل أنت متأكد من إرسالها لكل المستخدمين؟",
-        reply_markup=kb,
-    )
+    uid = message.from_user.id
+    if message.text and message.text.strip() in ("رجوع", "🔙 رجوع"):
+        _clear_broadcast_buffer(uid)
+        await state.clear()
+        await message.answer("تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(uid))
+        return
+
+    buf = _BROADCAST_BUFFERS.get(uid)
+    if buf is None:
+        buf = {"from_chat": message.chat.id, "msg_ids": [], "task": None, "prompt_msg_id": None}
+        _BROADCAST_BUFFERS[uid] = buf
+
+    buf["from_chat"] = message.chat.id
+    buf["msg_ids"].append(message.message_id)
+
+    if buf["task"] and not buf["task"].done():
+        buf["task"].cancel()
+
+    # Wait briefly when receiving a Telegram media group (album) so all photos/files are batched into one preview
+    delay = 0.85 if message.media_group_id else 0.15
+
+    async def _delayed_preview() -> None:
+        try:
+            await asyncio.sleep(delay)
+            await _send_broadcast_preview(message.bot, message.chat.id, uid)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Broadcast preview error: %s", exc)
+
+    buf["task"] = asyncio.create_task(_delayed_preview())
+
+
+@router.callback_query(PermissionFilter("can_manage"), F.data == "broadcast:clear")
+async def broadcast_clear(callback: CallbackQuery) -> None:
+    await callback.answer("تم مسح القائمة")
+    _clear_broadcast_buffer(callback.from_user.id)
+    try:
+        await callback.message.edit_text("تم مسح القائمة. أرسل الرسائل أو الصور/الملفات الجديدة الآن:")
+    except Exception:
+        pass
 
 
 @router.callback_query(PermissionFilter("can_manage"), F.data == "broadcast:confirm")
 async def broadcast_confirm(callback: CallbackQuery, state: FSMContext) -> None:
-    data = await state.get_data()
-    from_chat = data.get("broadcast_from_chat")
-    msg_id = data.get("broadcast_message_id")
-    bc_content = data.get("broadcast_content")
-    if (not from_chat or not msg_id) and not bc_content:
-        await callback.answer("❌ لا توجد رسالة للإرسال.", show_alert=True)
+    # Answer callback immediately to prevent Telegram 'query is too old' timeout
+    await callback.answer("جاري بدء الإرسال...")
+    uid = callback.from_user.id
+    buf = _BROADCAST_BUFFERS.pop(uid, None)
+    if buf and buf.get("task") and not buf["task"].done():
+        buf["task"].cancel()
+
+    if not buf or not buf.get("msg_ids"):
+        try:
+            await callback.message.edit_text("لا توجد رسالة للإرسال.")
+        except Exception:
+            pass
         await state.clear()
         return
-    from database.crud import get_all_users
-    users = await get_all_users()
-    sent = 0
-    failed = 0
-    await callback.message.edit_reply_markup(reply_markup=None)
-    status_msg = await callback.message.answer("📢 جاري الإرسال...")
-    for u in users:
-        try:
-            if from_chat and msg_id:
-                await callback.bot.copy_message(
-                    chat_id=u.user_id,
-                    from_chat_id=from_chat,
-                    message_id=msg_id,
-                )
-            elif bc_content and bc_content.get("text"):
-                await callback.bot.send_message(
-                    chat_id=u.user_id,
-                    text=bc_content["text"],
-                    parse_mode=None,
-                )
-            sent += 1
-        except Exception:
-            failed += 1
-    await status_msg.delete()
-    await callback.message.answer(
-        f"📢 تم الإرسال!\n✅ نجح: {sent}\n❌ فشل: {failed}",
-        reply_markup=await admin_main_keyboard(callback.from_user.id),
-    )
+
+    from_chat = buf["from_chat"]
+    msg_ids = sorted(set(buf["msg_ids"]))
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
     await state.clear()
-    await callback.answer()
+    asyncio.create_task(_run_broadcast_bg(callback.bot, callback.message.chat.id, uid, from_chat, msg_ids))
 
 
 @router.callback_query(PermissionFilter("can_manage"), F.data == "broadcast:cancel")
 async def broadcast_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    await callback.message.edit_reply_markup(reply_markup=None)
-    await callback.message.answer("❌ تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(callback.from_user.id))
+    await callback.answer("تم الإلغاء")
+    _clear_broadcast_buffer(callback.from_user.id)
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(callback.from_user.id))
     await state.clear()
-    await callback.answer()
 
 
 # ─── عرض سجلات الردود ───

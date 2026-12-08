@@ -314,7 +314,7 @@ def logs_type_keyboard() -> ReplyKeyboardMarkup:
 def errors_view_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🗑 حذف السجلات")],
+            [KeyboardButton(text="حذف الأخطاء"), KeyboardButton(text="تحديث الأخطاء")],
             [KeyboardButton(text="🔙 رجوع")],
         ],
         resize_keyboard=True,

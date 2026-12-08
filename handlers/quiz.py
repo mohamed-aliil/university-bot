@@ -605,18 +605,20 @@ async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
         await message.answer("ادخل مجلداً أولاً (أو أنشئ مجلداً للمادة) ثم أضف الكويز داخله.")
         return
     await state.set_state(QuizAdminState.waiting_json)
-    prompt_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="عرض البرومبت الجاهز للـ AI", callback_data="quiz_show_prompt")]
-    ])
+    prompt_text = get_ready_prompt()
     await message.answer(
         "<b>إضافة كويز عبر JSON</b>\n\n"
-        "أرسل لي الآن:\n"
-        "- ملف <code>.json</code> جاهز، أو\n"
-        "- الصق كود الـ JSON مباشرة في رسالة.\n\n"
-        "سيتم فحص الأسئلة وعرض معاينة قبل الحفظ مع اختيار إضافة توقيع البوت أو بدون.",
-        reply_markup=prompt_kb,
+        "<b>طريقة الاستخدام:</b>\n"
+        "1. انسخ البرومبت الموجود بالأسفل.\n"
+        "2. أعطه لأي نموذج AI خارجي (مثل ChatGPT أو Gemini أو Claude) مع ملف الشيت أو المحاضرة.\n"
+        "3. انسخ كود الـ JSON الناتج والصقه هنا مباشرة، أو أرسله كملف <code>.json</code>.\n"
+        "4. سيعرض لك البوت معاينة قبل الحفظ مع خيار إضافة توقيع البوت أو بدون.",
+        reply_markup=_back_kb(),
     )
-    await message.answer("في انتظار ملف أو كود JSON (أو اضغط رجوع للإلغاء):", reply_markup=_back_kb())
+    await message.answer(
+        "<b>البرومبت الجاهز (اضغط للنسخ):</b>\n\n"
+        f"<code>{html_mod.escape(prompt_text)}</code>"
+    )
 
 
 @router.message(QuizAdminState.waiting_json, AdminFilter(), F.text.in_(_BACK_TEXTS))
