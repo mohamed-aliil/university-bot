@@ -1319,13 +1319,8 @@ async def quiz_student_navigate(message: Message, state: FSMContext) -> None:
             from handlers.materials import student_entry
             await student_entry(message, state)
             return
-        from handlers.messages import ContactState
-        from keyboards.reply import communication_keyboard
-        await state.set_state(ContactState.waiting_for_message)
-        await message.answer(
-            "نَافِذَة التَّوَاصُل\nأرسل رسالتك الآن وسيتم الرد عليك في أقرب وقت.",
-            reply_markup=communication_keyboard(),
-        )
+        from handlers.messages import contact_prompt
+        await contact_prompt(message, state)
         return
 
     fid = (await state.get_data()).get("folder_id")

@@ -933,11 +933,8 @@ async def student_navigate(message: Message, state: FSMContext) -> None:
                 await quiz_student_entry(message, state)
                 return
             if text == "نَافِذَة التَّوَاصُل":
-                await state.set_state(ContactState.waiting_for_message)
-                await message.answer(
-                    "📬 نَافِذَة التَّوَاصُل\nأرسل رسالتك الآن وسيتم الرد عليك في أقرب وقت.",
-                    reply_markup=communication_keyboard(),
-                )
+                from handlers.messages import contact_prompt
+                await contact_prompt(message, state)
                 return
             if text == "نَافِذَةُ المَوَادَ":
                 from database.crud import is_materials_active
