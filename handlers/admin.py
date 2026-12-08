@@ -1358,62 +1358,44 @@ async def logs_messages_start(message: Message, state: FSMContext) -> None:
 async def logs_users(message: Message, state: FSMContext) -> None:
     await state.clear()
     from database.crud import get_all_user_messages, get_all_users
-    from database.database import async_session
-    from database.models import AILog
-    from sqlalchemy import select
 
-    msgs = await get_all_user_messages(limit=25)
+    msgs = await get_all_user_messages(limit=200)
     all_users = await get_all_users()
     users_map = {u.user_id: u for u in all_users}
 
-    ai_logs = []
-    try:
-        async with async_session() as s:
-            r = await s.execute(select(AILog).order_by(AILog.created_at.desc()).limit(15))
-            ai_logs = list(r.scalars().all())
-    except Exception as exc:
-        logger.warning("logs_users AILog query failed: %s", exc)
-
-    if not msgs and not ai_logs:
+    if not msgs:
         await message.answer("📋 لا توجد سجلات نشاط للمستخدمين بعد.", reply_markup=logs_type_keyboard())
         return
 
-    events = []
+    # Keep only the latest activity per user (no duplicate names, and no AI chat logs)
+    latest_by_user: dict[int, tuple] = {}
     for m in msgs:
+        raw_content = (m.content or m.caption or f"[{m.message_type or 'text'}]").strip()
+        if raw_content.startswith("[طلب AI]"):
+            continue
+        prev = latest_by_user.get(m.user_id)
+        if prev is not None and prev[0] >= m.created_at:
+            continue
         u = users_map.get(m.user_id)
         uname = u.full_name if u and u.full_name else "مستخدم"
         uhandle = f" (@{u.username})" if u and u.username else ""
         mtype = m.message_type or "text"
-        if mtype == "materials_action":
-            badge = "📚 نشاط مواد"
-        else:
-            badge = "✉️ رسالة تواصل"
-        raw_content = (m.content or m.caption or f"[{mtype}]").strip()
-        if raw_content.startswith("[طلب AI]"):
-            badge = "🤖 تحويل من AI"
-            raw_content = raw_content.replace("[طلب AI]", "").split("سجل المحادثة:")[0].strip()
-        events.append((
+        badge = "📚 نشاط مواد" if mtype == "materials_action" else "✉️ رسالة تواصل"
+        latest_by_user[m.user_id] = (
             m.created_at,
             f"👤 <b>{html_mod.escape(uname)}</b>{html_mod.escape(uhandle)} (🆔 <code>{m.user_id}</code>)\n"
             f"🏷 {badge}: {html_mod.escape(raw_content[:120])}\n"
             f"🕐 {m.created_at.strftime('%Y-%m-%d %H:%M')}"
-        ))
+        )
 
-    for al in ai_logs:
-        u = users_map.get(al.user_id)
-        uname = al.user_name or (u.full_name if u else "مستخدم")
-        uhandle = f" (@{u.username})" if u and u.username else ""
-        events.append((
-            al.created_at,
-            f"👤 <b>{html_mod.escape(uname)}</b>{html_mod.escape(uhandle)} (🆔 <code>{al.user_id}</code>)\n"
-            f"🤖 نشاط AI: {html_mod.escape((al.action or '')[:120])}\n"
-            f"🕐 {al.created_at.strftime('%Y-%m-%d %H:%M')}"
-        ))
+    if not latest_by_user:
+        await message.answer("📋 لا توجد سجلات نشاط للمستخدمين بعد.", reply_markup=logs_type_keyboard())
+        return
 
-    events.sort(key=lambda x: x[0], reverse=True)
+    events = sorted(latest_by_user.values(), key=lambda x: x[0], reverse=True)
     top_lines = [e[1] for e in events[:25]]
 
-    header = f"📋 <b>سجلات نشاط المستخدمين (آخر {len(top_lines)} عملية):</b>\n\n"
+    header = f"📋 <b>سجلات نشاط المستخدمين (آخر {len(top_lines)} مستخدم):</b>\n\n"
     body = "\n──────────────\n".join(top_lines)
     full_text = header + body
 
