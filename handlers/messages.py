@@ -248,25 +248,25 @@ async def handle_all_messages(message: Message, state: FSMContext) -> None:
             username=user_d.username,
         )
         is_super = user_d.id in settings.admin_ids
-        if is_super:
+        if not is_in_user_mode(user_d.id) and is_super:
             await message.answer(
-                f"أهلاً بك {user_d.full_name} 🙋‍♂️\n\n🔧 لوحة التحكم الخاصة بك:",
+                f"أهلاً بك {html_mod.escape(user_d.full_name or '')} 🙋‍♂️\n\n🔧 لوحة التحكم الخاصة بك:",
                 reply_markup=await _admin_kb(user_d.id),
             )
         else:
             is_admin_db = await is_admin_user(user_d.id)
-            if is_admin_db:
+            if not is_in_user_mode(user_d.id) and is_admin_db:
                 await message.answer(
-                    f"أهلاً بك {user_d.full_name} 🙋‍♂️\n\nأنت مشرف في البوت.\nاستخدم الأزرار أدناه للتحكم.",
+                    f"أهلاً بك {html_mod.escape(user_d.full_name or '')} 🙋‍♂️\n\nأنت مشرف في البوت.\nاستخدم الأزرار أدناه للتحكم.",
                     reply_markup=await _admin_kb(user_d.id),
                 )
             else:
                 await message.answer(
-                    f"مرحباً {user_d.first_name} 🙋‍♂️\n"
+                    f"مرحباً {html_mod.escape(user_d.first_name or '')} 🙋‍♂️\n"
                     "بوابتك الرسمية للحصول على الشيتات والملخصات وتبادل العون الأكاديمي؛\n"
                     "أرسل استفسارك أو مساهمتك لنشرها ومساعدة زملائك الآن،\n"
                     "وسيتولى فريق الإشراف الرد عليك فوراً.",
-                    reply_markup=main_keyboard(),
+                    reply_markup=main_keyboard(user_d.id),
                 )
         return
 
@@ -299,7 +299,7 @@ async def handle_all_messages(message: Message, state: FSMContext) -> None:
         autoreplies = await get_all_autoreplies()
         for ar in autoreplies:
             if ar.trigger.lower() in message.text.lower():
-                await message.answer(ar.response)
+                await message.answer(ar.response, parse_mode=None)
                 break
 
     content_data = extract_message_content(message)

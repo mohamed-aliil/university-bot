@@ -267,6 +267,7 @@ async def reply_to_user(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.answer(
         f"💬 اختر رداً سريعاً للمستخدم {user_name} أو اكتب رداً مخصصاً:",
         reply_markup=kb,
+        parse_mode=None,
     )
     await callback.answer()
 
@@ -295,7 +296,7 @@ async def ban_user_handler(callback: CallbackQuery) -> None:
             target_id=user_id,
             target_name=user_name,
         )
-        await callback.message.answer(f"✅ تم حظر المستخدم {user_name} بنجاح.")
+        await callback.message.answer(f"✅ تم حظر المستخدم {user_name} بنجاح.", parse_mode=None)
     else:
         await callback.message.answer("❌ لم يتم العثور على المستخدم.")
     await callback.answer()
@@ -385,7 +386,7 @@ async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> Non
             action_type="quick_reply",
             details=f"رد سريع: {ar.trigger}",
         )
-        await callback.message.answer(f"✅ تم إرسال الرد السريع إلى {user_name}.")
+        await callback.message.answer(f"✅ تم إرسال الرد السريع إلى {user_name}.", parse_mode=None)
 
         data = await state.get_data()
         after_action = data.get("after_reply_action")
@@ -412,6 +413,7 @@ async def custom_reply_handler(callback: CallbackQuery, state: FSMContext) -> No
     await callback.message.answer(
         f"✏️ أرسل ردك الآن للمستخدم {user_name}:",
         reply_markup=cancel_keyboard(),
+        parse_mode=None,
     )
     await callback.answer()
 
@@ -804,9 +806,36 @@ async def show_users_list(target, search: str = "") -> None:
 @router.message(AdminFilter(), F.text == "رجوع")
 async def back_to_main(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
-    if cur and (cur.startswith("MState") or cur.startswith("EditContentState")):
+    if cur == "BroadcastState:waiting_for_msg":
+        _clear_broadcast_buffer(message.from_user.id)
+        await state.clear()
+        await message.answer("تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(message.from_user.id))
+        return
+    if cur and cur.startswith("EditContentState:"):
+        from handlers.materials import MState, content_edit_kb, _BULK_LINK_BUFFERS
+        old = _BULK_LINK_BUFFERS.pop(message.from_user.id, None)
+        if old and old.get("task") and not old["task"].done():
+            old["task"].cancel()
+        await state.set_state(MState.edit_menu)
+        await message.answer("تم العودة لقائمة تعديل المحتوى.", reply_markup=content_edit_kb())
+        return
+    if cur in ("MState:add_item_title", "MState:bulk_forward_items", "MState:add_folder", "MState:deleting", "MState:edit_menu", "MState:rename_folder", "MState:edit_folder_reply"):
+        from handlers.materials import MState, render_admin, _BULK_FOLDER_BUFFERS
+        old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
+        if old and old.get("task") and not old["task"].done():
+            old["task"].cancel()
+        data = await state.get_data()
+        fid = data.get("parent_id") if cur == "MState:add_folder" else data.get("folder_id")
+        await state.set_state(MState.browsing)
+        await render_admin(message, fid)
+        return
+    if cur and cur.startswith("MState"):
         from handlers.materials import handle_back
         await handle_back(message, state)
+        return
+    if cur == "ReviewState:browsing":
+        await state.clear()
+        await message.answer("🔧 القائمة الرئيسية:", reply_markup=await admin_main_keyboard(message.from_user.id))
         return
     data = await state.get_data()
     if data.get("in_errors_view"):
@@ -845,6 +874,7 @@ async def add_reply_save(message: Message, state: FSMContext) -> None:
     await message.answer(
         f"✅ تمت إضافة الرد السريع!\n🔑 {ar.trigger}\n💬 {ar.response}",
         reply_markup=await admin_main_keyboard(message.from_user.id),
+        parse_mode=None,
     )
     await state.clear()
 
@@ -879,7 +909,7 @@ async def list_replies(message: Message) -> None:
     text = "📋 الردود السريعة:\n\n"
     for ar in replies:
         text += f"• [{ar.id}] 🔑 {ar.trigger}\n  💬 {ar.response}\n\n"
-    await message.answer(text)
+    await message.answer(text, parse_mode=None)
 
 
 @router.message(PermissionFilter("can_ban"), F.text == "/unbanall")
@@ -897,7 +927,7 @@ async def panel_button(message: Message, state: FSMContext) -> None:
         await materials_entry(message, state)
     except Exception as e:
         import traceback
-        await message.answer(f"❌ خطأ: {e}\n\n{traceback.format_exc()[:500]}")
+        await message.answer(f"❌ خطأ: {e}\n\n{traceback.format_exc()[:500]}", parse_mode=None)
 
 
 @router.message(SuperAdminFilter(), F.text == "إيقاف البوت")
@@ -2354,6 +2384,7 @@ async def review_reply_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.answer(
         f"💬 اختر رداً سريعاً للمستخدم {user_name} أو اكتب رداً مخصصاً:",
         reply_markup=kb,
+        parse_mode=None,
     )
     await callback.answer()
 

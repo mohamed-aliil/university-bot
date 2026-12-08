@@ -4,6 +4,7 @@ import html as html_mod
 import json
 import logging
 import os
+import re as _re
 import time as _time
 import traceback
 
@@ -11,7 +12,9 @@ from services.gemini import LAST_AI_MS
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import ErrorEvent, Update, CallbackQuery
 from aiogram.filters import CommandStart
@@ -239,6 +242,29 @@ async def _report_error(bot, update, e: Exception) -> None:
     )
 
 
+class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
+    """Global safety net: if any outgoing message fails Telegram HTML entity parsing,
+    automatically strip HTML tags, disable parse_mode, and retry cleanly."""
+    _TAG_RE = _re.compile(r"</?[a-zA-Z][^>]*>")
+
+    async def __call__(self, make_request, bot: Bot, method):
+        try:
+            return await make_request(bot, method)
+        except TelegramBadRequest as exc:
+            if "can't parse entities" not in str(exc).lower():
+                raise
+            logger.warning("SafeHTML fallback triggered on %s: %s", type(method).__name__, exc)
+            retry_kwargs = {"parse_mode": None}
+            if getattr(method, "text", None):
+                cleaned = self._TAG_RE.sub("", method.text)
+                retry_kwargs["text"] = html_mod.unescape(cleaned)
+            if getattr(method, "caption", None):
+                cleaned_cap = self._TAG_RE.sub("", method.caption)
+                retry_kwargs["caption"] = html_mod.unescape(cleaned_cap)
+            safe_method = method.model_copy(update=retry_kwargs)
+            return await make_request(bot, safe_method)
+
+
 async def main() -> None:
     setup_logger()
 
@@ -246,6 +272,7 @@ async def main() -> None:
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    bot.session.middleware(SafeHTMLRequestMiddleware())
     dp = Dispatcher()
     dp.include_router(start.router)
     dp.include_router(quiz.router)
