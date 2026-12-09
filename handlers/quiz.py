@@ -886,6 +886,9 @@ async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -
         await callback.answer("انتهت جلسة المعاينة، أرسل الملف مجدداً.", show_alert=True)
         return
 
+    # Answer callback immediately so button never lags
+    await callback.answer("جاري الحفظ...")
+
     use_branding = (action == "brand")
     saved_names = []
     total_qs = 0
@@ -900,11 +903,13 @@ async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -
         saved_names.append(qz["title"])
         total_qs += len(qz["questions"])
 
-    await save_admin_action(
-        callback.from_user.id,
-        callback.from_user.full_name or "",
-        "add_quiz",
-        f"كويز: {', '.join(saved_names)} ({total_qs} سؤال)",
+    asyncio.create_task(
+        save_admin_action(
+            callback.from_user.id,
+            callback.from_user.full_name or "",
+            "add_quiz",
+            f"كويز: {', '.join(saved_names)} ({total_qs} سؤال)",
+        )
     )
     await state.update_data(pending_quizzes=None)
     await state.set_state(QuizAdminState.browsing)
@@ -915,7 +920,6 @@ async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -
         f"التوقيع: {brand_label}",
     )
     await _render_admin_folder(callback.message, fid)
-    await callback.answer("تم الحفظ")
 
 
 # ─── Delete folder or quiz ───
@@ -1293,6 +1297,28 @@ async def quiz_student_entry(message: Message, state: FSMContext) -> None:
     await _render_student_folder(message, None)
 
 
+@router.message(F.text == "تخطي السؤال")
+async def quiz_student_skip_btn(message: Message) -> None:
+    user_id = message.from_user.id
+    sess = _ACTIVE_SESSIONS.get(user_id)
+    if not sess:
+        await message.answer("لا يوجد اختبار نشط حالياً.")
+        return
+    lock: asyncio.Lock = sess["lock"]
+    async with lock:
+        task = sess.get("timeout_task")
+        if task and not task.done():
+            task.cancel()
+        sess["timeout_task"] = None
+        pid = sess.get("current_poll_id")
+        if pid:
+            _POLL_TO_USER.pop(pid, None)
+        sess["current_poll_id"] = None
+        sess["skipped"] += 1
+        sess["index"] += 1
+    await _send_next_poll(message.bot, user_id)
+
+
 @router.message(F.text == "إيقاف الاختبار")
 async def quiz_student_stop_btn(message: Message, state: FSMContext) -> None:
     user_id = message.from_user.id
@@ -1439,74 +1465,104 @@ async def _send_next_poll(bot: Bot, user_id: int) -> None:
     if not sess:
         return
 
-    idx = sess["index"]
-    questions = sess["questions"]
-    total = len(questions)
+    lock: asyncio.Lock = sess["lock"]
+    async with lock:
+        if user_id not in _ACTIVE_SESSIONS:
+            return
+        idx = sess["index"]
+        questions = sess["questions"]
+        total = len(questions)
 
-    if idx >= total:
-        await _finish_quiz_session(bot, user_id)
-        return
-
-    q = questions[idx]
-    timer = sess["timer"]
-    q_brand = sess["q_brand"]
-    e_brand = sess["e_brand"]
-    protect = sess["protect"]
-
-    try:
-        if q.get("code"):
-            await bot.send_message(
-                chat_id=sess["chat_id"],
-                text=format_code_block_html(q["code"], q.get("lang"), idx + 1, total),
-                parse_mode="HTML",
-                protect_content=protect,
-            )
-            await asyncio.sleep(0.2)
-        sent = await bot.send_poll(
-            chat_id=sess["chat_id"],
-            question=format_poll_question(q["q"], idx + 1, total, q_brand),
-            options=q["options"],
-            type="quiz",
-            correct_option_id=q["answer"],
-            explanation=format_poll_explanation(q["explanation"], e_brand),
-            is_anonymous=False,
-            open_period=timer if timer >= 5 else None,
-            protect_content=protect,
-        )
-    except Exception as e:
-        logger.exception("Error sending quiz poll for user %s: %s", user_id, e)
-        _cleanup_session(user_id)
-        try:
-            await bot.send_message(sess["chat_id"], "حدث خطأ أثناء إرسال السؤال. يرجى إعادة المحاولة.")
-        except Exception:
+        if idx >= total:
             pass
-        return
+        else:
+            q = questions[idx]
+            timer = sess["timer"]
+            q_brand = sess["q_brand"]
+            e_brand = sess["e_brand"]
+            protect = sess["protect"]
 
-    poll_id = sent.poll.id
-    sess["current_poll_id"] = poll_id
-    sess["expected_answer"] = q["answer"]
-    _POLL_TO_USER[poll_id] = user_id
-
-    if timer >= 5:
-        async def _on_timeout(expected_pid: str) -> None:
+            sent = None
             try:
-                await asyncio.sleep(timer + 1.5)
-                cur = _ACTIVE_SESSIONS.get(user_id)
-                if not cur or cur.get("current_poll_id") != expected_pid:
-                    return
-                _POLL_TO_USER.pop(expected_pid, None)
-                cur["current_poll_id"] = None
-                cur["skipped"] += 1
-                cur["index"] += 1
-                await bot.send_message(cur["chat_id"], "انتهى وقت السؤال، ننتقل للسؤال التالي...")
-                await asyncio.sleep(0.8)
-                await _send_next_poll(bot, user_id)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                logger.exception("Quiz timeout handler error: %s", exc)
+                if q.get("code"):
+                    await bot.send_message(
+                        chat_id=sess["chat_id"],
+                        text=format_code_block_html(q["code"], q.get("lang"), idx + 1, total),
+                        parse_mode="HTML",
+                        protect_content=protect,
+                    )
+                    await asyncio.sleep(0.15)
+                exp_formatted = format_poll_explanation(q["explanation"], e_brand)
+                try:
+                    sent = await bot.send_poll(
+                        chat_id=sess["chat_id"],
+                        question=format_poll_question(q["q"], idx + 1, total, q_brand),
+                        options=q["options"],
+                        type="quiz",
+                        correct_option_id=q["answer"],
+                        explanation=exp_formatted,
+                        is_anonymous=False,
+                        open_period=timer if timer >= 5 else None,
+                        protect_content=protect,
+                    )
+                except Exception as poll_exc:
+                    # Retry without explanation/open_period if Telegram rejected entity/length
+                    logger.warning("send_poll retry without explanation on q %d: %s", idx + 1, poll_exc)
+                    sent = await bot.send_poll(
+                        chat_id=sess["chat_id"],
+                        question=format_poll_question(q["q"], idx + 1, total, None),
+                        options=q["options"],
+                        type="quiz",
+                        correct_option_id=q["answer"],
+                        is_anonymous=False,
+                        protect_content=protect,
+                    )
+            except Exception as e:
+                logger.exception("Error sending quiz poll q %d for user %s: %s", idx + 1, user_id, e)
+                # Skip corrupted question instead of aborting the whole quiz
+                sess["skipped"] += 1
+                sess["index"] += 1
+                sent = None
 
-        sess["timeout_task"] = asyncio.create_task(_on_timeout(poll_id))
+            if sent is not None:
+                poll_id = sent.poll.id
+                sess["current_poll_id"] = poll_id
+                sess["expected_answer"] = q["answer"]
+                _POLL_TO_USER[poll_id] = user_id
+
+                if timer >= 5:
+                    async def _on_timeout(expected_pid: str) -> None:
+                        try:
+                            await asyncio.sleep(timer + 1.5)
+                            cur = _ACTIVE_SESSIONS.get(user_id)
+                            if not cur:
+                                return
+                            async with cur["lock"]:
+                                if cur.get("current_poll_id") != expected_pid:
+                                    return
+                                _POLL_TO_USER.pop(expected_pid, None)
+                                cur["current_poll_id"] = None
+                                cur["skipped"] += 1
+                                cur["index"] += 1
+                            await bot.send_message(cur["chat_id"], "انتهى وقت السؤال، ننتقل للسؤال التالي...")
+                            await asyncio.sleep(0.4)
+                            await _send_next_poll(bot, user_id)
+                        except asyncio.CancelledError:
+                            return
+                        except Exception as exc:
+                            logger.exception("Quiz timeout handler error: %s", exc)
+
+                    sess["timeout_task"] = asyncio.create_task(_on_timeout(poll_id))
+                return
+
+    # Reached end of quiz OR skipped a failed question -> recurse/finish outside lock
+    cur_after = _ACTIVE_SESSIONS.get(user_id)
+    if not cur_after:
+        return
+    if cur_after["index"] >= len(cur_after["questions"]):
+        await _finish_quiz_session(bot, user_id)
+    else:
+        await _send_next_poll(bot, user_id)
 
 
 async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
@@ -1657,10 +1713,11 @@ async def _start_quiz_session(
         "current_poll_id": None,
         "expected_answer": None,
         "timeout_task": None,
+        "lock": asyncio.Lock(),
     }
 
     stop_reply_kb = ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="إيقاف الاختبار")]],
+        keyboard=[[KeyboardButton(text="تخطي السؤال"), KeyboardButton(text="إيقاف الاختبار")]],
         resize_keyboard=True,
     )
     await bot.send_message(
@@ -1721,30 +1778,39 @@ async def quiz_run_callback(callback: CallbackQuery) -> None:
 @router.poll_answer()
 async def quiz_poll_answer_handler(poll_answer: PollAnswer, bot: Bot) -> None:
     poll_id = poll_answer.poll_id
+    pa_uid = poll_answer.user.id if poll_answer.user else None
     logger.info(
         "Quiz poll_answer received: poll_id=%s user=%s options=%s",
         poll_id,
-        poll_answer.user.id if poll_answer.user else None,
+        pa_uid,
         poll_answer.option_ids,
     )
-    user_id = _POLL_TO_USER.pop(poll_id, None)
+    user_id = _POLL_TO_USER.get(poll_id) or pa_uid
     if user_id is None:
         return
 
     sess = _ACTIVE_SESSIONS.get(user_id)
-    if not sess or sess.get("current_poll_id") != poll_id:
+    if not sess:
+        _POLL_TO_USER.pop(poll_id, None)
         return
 
-    task = sess.get("timeout_task")
-    if task and not task.done():
-        task.cancel()
-    sess["timeout_task"] = None
-    sess["current_poll_id"] = None
+    # Acquire session lock so we never race ahead of _send_next_poll registering current_poll_id
+    async with sess["lock"]:
+        _POLL_TO_USER.pop(poll_id, None)
+        if sess.get("current_poll_id") != poll_id:
+            return
 
-    chosen = poll_answer.option_ids[0] if poll_answer.option_ids else -1
-    if chosen == sess.get("expected_answer"):
-        sess["score"] += 1
+        task = sess.get("timeout_task")
+        if task and not task.done():
+            task.cancel()
+        sess["timeout_task"] = None
+        sess["current_poll_id"] = None
 
-    sess["index"] += 1
-    await asyncio.sleep(1.2)
+        chosen = poll_answer.option_ids[0] if poll_answer.option_ids else -1
+        if chosen == sess.get("expected_answer"):
+            sess["score"] += 1
+
+        sess["index"] += 1
+
+    await asyncio.sleep(0.55)
     await _send_next_poll(bot, user_id)

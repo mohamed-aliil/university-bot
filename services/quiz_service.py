@@ -132,11 +132,19 @@ def _strip_code_fences(raw: str) -> str:
     return text.strip()
 
 
+def _utf16_len(s: str) -> int:
+    return len(s.encode("utf-16-le")) // 2
+
+
 def _truncate(text: str, limit: int) -> tuple[str, bool]:
+    """Truncate string so both Python len() and Telegram UTF-16 entity length stay <= limit."""
     text = text.strip()
-    if len(text) <= limit:
+    if len(text) <= limit and _utf16_len(text) <= limit:
         return text, False
-    return text[: max(1, limit - 1)].rstrip() + "…", True
+    out = text[: max(1, limit - 1)]
+    while out and _utf16_len(out) > max(1, limit - 1):
+        out = out[:-1]
+    return out.rstrip() + "…", True
 
 
 def parse_quiz_json(raw_text: str) -> tuple[list[dict], list[str], str | None]:

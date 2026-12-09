@@ -987,7 +987,7 @@ async def get_all_materials() -> dict:
     return await _get_all_materials_cached()
 
 
-@ttl_cache("get_all_materials", ttl=600.0)
+@ttl_cache("get_all_materials", ttl=3600.0)
 async def _get_all_materials_cached() -> dict:
     async with async_session() as session:
         folders = (await session.execute(select(Folder))).scalars().all()

@@ -192,6 +192,8 @@ def _get_chat_lock(update: Update) -> asyncio.Lock:
         chat_id = update.message.chat.id
     elif update.callback_query and update.callback_query.message:
         chat_id = update.callback_query.message.chat.id
+    elif update.poll_answer and update.poll_answer.user:
+        chat_id = update.poll_answer.user.id
     if chat_id is None:
         return None
     if len(_chat_locks) > 2000:

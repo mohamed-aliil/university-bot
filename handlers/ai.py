@@ -970,11 +970,24 @@ async def index_single_sheet_message(
     return f"{full_path} / {title_clean}"
 
 
+_SHEET_ANALYZE_RUNNING: bool = False
+
+
 @router.message(AdminFilter(), F.text == "تحليل شيتات القناة للـ AI")
 async def ai_analyze_channel_sheets(message: Message) -> None:
+    global _SHEET_ANALYZE_RUNNING
+    if _SHEET_ANALYZE_RUNNING:
+        await message.answer("عملية فهرسة الشيتات تعمل بالفعل في الخلفية حالياً، انتظر اكتمالها.")
+        return
     status_msg = await message.answer(
-        "جاري فهرسة شيتات شجرة المواد فقط إلى فهرس الشيتات الذكي (منفصل تماماً عن المقالات)..."
+        "بدأت فهرسة شيتات شجرة المواد في الخلفية (يمكنك الاستمرار في استخدام البوت بحرية بينما يتحدث التقدم هنا)..."
     )
+    asyncio.create_task(_run_analyze_channel_sheets_bg(message, status_msg))
+
+
+async def _run_analyze_channel_sheets_bg(message: Message, status_msg: Message) -> None:
+    global _SHEET_ANALYZE_RUNNING
+    _SHEET_ANALYZE_RUNNING = True
     try:
         mats = await get_all_materials()
         folders_by_id = {f.id: f for f in mats["folders"]}
@@ -1115,6 +1128,8 @@ async def ai_analyze_channel_sheets(message: Message) -> None:
     except Exception as e:
         logger.exception("ai_analyze_channel_sheets error")
         await status_msg.edit_text(f"حدث خطأ أثناء التحليل: {str(e)[:200]}", parse_mode=None)
+    finally:
+        _SHEET_ANALYZE_RUNNING = False
 
 
 @router.message(AdminFilter(), F.text == "رجوع")

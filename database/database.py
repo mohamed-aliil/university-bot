@@ -22,7 +22,7 @@ if _url.startswith("postgresql+asyncpg"):
 
 _pool_kwargs = {}
 if _url.startswith("postgresql+asyncpg"):
-    _pool_kwargs = {"pool_size": 5, "max_overflow": 10, "pool_recycle": 300}
+    _pool_kwargs = {"pool_size": 5, "max_overflow": 10, "pool_recycle": 180}
 
 engine = create_async_engine(_url, echo=False, pool_pre_ping=False, connect_args=_connect_args, **_pool_kwargs)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
