@@ -21,7 +21,7 @@ from database.crud import (add_qa, update_qa, delete_qa, get_all_qa, save_pdf_co
                              get_stats, get_all_user_messages, get_admin_permissions, save_admin_action,
                              get_all_sheet_indices, upsert_sheet_index, cleanup_orphan_sheet_indices)
 from keyboards.reply import ai_admin_keyboard, ai_qa_keyboard, ai_articles_keyboard, ai_user_keyboard, main_keyboard, cancel_keyboard, smart_mode_keyboard, agreement_keyboard
-from services.gemini import call_gemini, call_groq_vision
+from services.gemini import call_gemini, call_groq_vision, has_usable_gemini_key
 from services.ai_context import get_cached_context, clear_ai_context
 from config import settings
 
@@ -1499,9 +1499,16 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
         pass
 
     answer = None
-    if settings.gemini_keys:
+    if has_usable_gemini_key():
         system_prompt = _compose_system_prompt(ctx, hist_turns=8)
-        answer = await call_gemini(user_prompt, system_prompt=system_prompt, max_tokens=2048, use_groq=False, history=history[-6:])
+        answer = await call_gemini(
+            user_prompt,
+            system_prompt=system_prompt,
+            max_tokens=2048,
+            use_groq=False,
+            history=history[-6:],
+            allow_silent_fallback=True,
+        )
     if not answer:
         groq_ctx = _select_relevant_context(
             q, history, raw_ctx if "raw_ctx" in locals() else {}, max_articles_chars=2100, compact=True
@@ -2072,7 +2079,15 @@ async def _ai_admin_chat_message(message: Message, state: FSMContext) -> None:
         f"{history_note}"
     )
 
-    answer = await call_gemini(q, system_prompt=admin_system_prompt, use_groq=False, history=admin_history[-5:])
+    answer = None
+    if has_usable_gemini_key():
+        answer = await call_gemini(
+            q,
+            system_prompt=admin_system_prompt,
+            use_groq=False,
+            history=admin_history[-5:],
+            allow_silent_fallback=True,
+        )
     if not answer:
         answer = await call_gemini(q, system_prompt=admin_system_prompt, use_groq=True, history=admin_history[-5:])
     if not answer:

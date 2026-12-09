@@ -72,8 +72,12 @@ async def call_gemini(
     max_tokens: int = 1024,
     use_groq: bool = True,
     history: list[dict] | None = None,
+    allow_silent_fallback: bool = False,
 ) -> str | None:
     global LAST_GROQ_ERROR, LAST_GEMINI_ERROR, LAST_CALL_ERROR
+    LAST_GROQ_ERROR = ""
+    LAST_GEMINI_ERROR = ""
+    LAST_CALL_ERROR = ""
     t0 = time.perf_counter()
     effective_system = system_prompt if system_prompt else _MINIMAL_SYSTEM_PROMPT
     try:
@@ -90,8 +94,11 @@ async def call_gemini(
                     LAST_AI_MS["ms"] = (time.perf_counter() - t0) * 1000
                     return result
 
-        # Fallback to Gemini keys (always gets full system prompt)
+        # Fallback to usable Gemini keys (skipping keys on quota/invalid cooldown)
+        now = time.monotonic()
         for key in settings.gemini_keys:
+            if now < _GEMINI_KEY_COOLDOWN.get(key[:12], 0.0):
+                continue
             result = await _call_gemini(prompt, effective_system, key, max_tokens=max_tokens, history=history)
             if result:
                 LAST_AI_MS["ms"] = (time.perf_counter() - t0) * 1000
@@ -100,13 +107,19 @@ async def call_gemini(
         LAST_CALL_ERROR = f"{type(e).__name__}: {str(e)[:250]}"
         logger.exception("call_gemini failed")
     if not (LAST_GROQ_ERROR or LAST_GEMINI_ERROR or LAST_CALL_ERROR):
-        LAST_CALL_ERROR = "no Groq/Gemini keys configured or all providers failed silently"
-    logger.error(
-        "call_gemini exhausted all AI providers (groq=%s | gemini=%s | call=%s)",
-        LAST_GROQ_ERROR or "none",
-        LAST_GEMINI_ERROR or "none",
-        LAST_CALL_ERROR or "none",
-    )
+        if not use_groq and not settings.gemini_keys:
+            LAST_CALL_ERROR = "GEMINI_API_KEYS not configured"
+        elif not settings.groq_keys and not settings.gemini_keys:
+            LAST_CALL_ERROR = "neither GROQ_API_KEYS nor GEMINI_API_KEYS configured"
+        else:
+            LAST_CALL_ERROR = "all configured keys are on rate-limit cooldown"
+    if not allow_silent_fallback:
+        logger.error(
+            "call_gemini exhausted all AI providers (groq=%s | gemini=%s | call=%s)",
+            LAST_GROQ_ERROR or "none",
+            LAST_GEMINI_ERROR or "none",
+            LAST_CALL_ERROR or "none",
+        )
     LAST_AI_MS["ms"] = (time.perf_counter() - t0) * 1000
     return None
 
@@ -115,6 +128,17 @@ LAST_AI_MS: dict = {"ms": 0.0, "model": ""}
 
 # Models that recently got Groq 429 (rate limit): skipped for 25s per (key, model)
 _MODEL_COOLDOWN: dict[tuple[str, str], float] = {}
+
+# Gemini keys on cooldown -> monotonic expiration timestamp (300s on 429, 3600s on 400/403 invalid key)
+_GEMINI_KEY_COOLDOWN: dict[str, float] = {}
+
+
+def has_usable_gemini_key() -> bool:
+    """Return True if at least one configured Gemini API key is not currently on cooldown."""
+    if not settings.gemini_keys:
+        return False
+    now = time.monotonic()
+    return any(now >= _GEMINI_KEY_COOLDOWN.get(k[:12], 0.0) for k in settings.gemini_keys)
 
 # Models that are permanently deprecated/removed (404) - never retry
 _DEPRECATED_MODELS: set[str] = {"openai/gpt-oss-120b", "gpt-oss-120b"}
@@ -161,6 +185,7 @@ async def _call_groq(
     MODELS = [
         "openai/gpt-oss-20b",
         "qwen/qwen3.6-27b",
+        "llama-3.3-70b-versatile",
     ]
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -267,6 +292,12 @@ async def _call_gemini(
     max_tokens: int = 1024,
     history: list[dict] | None = None,
 ) -> str | None:
+    global LAST_GEMINI_ERROR
+    key_id = api_key[:12]
+    if time.monotonic() < _GEMINI_KEY_COOLDOWN.get(key_id, 0.0):
+        LAST_GEMINI_ERROR = "Gemini key on cooldown"
+        return None
+
     hist_block = ""
     if history:
         h_lines = []
@@ -282,33 +313,49 @@ async def _call_gemini(
     else:
         full_prompt = f"{hist_block}\n\n{prompt}".strip()
 
-    MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"]
+    MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite"]
 
     for model in MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         payload = {
             "contents": [{"parts": [{"text": full_prompt}]}],
             "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
         }
         try:
             session = _get_http_session()
-            if True:
-                async with session.post(
-                    url, json=payload, timeout=aiohttp.ClientTimeout(total=20)
-                ) as resp:
-                    if resp.status == 429:
-                        logger.warning("Quota exceeded for Gemini key")
+            async with session.post(
+                url, json=payload, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                if resp.status == 429:
+                    body = await resp.text()
+                    LAST_GEMINI_ERROR = f"429 quota exceeded on {model}: {body[:120]}"
+                    _GEMINI_KEY_COOLDOWN[key_id] = time.monotonic() + 300.0
+                    logger.warning("Gemini key %s hit 429 quota — cooling down for 5m", key_id[:8])
+                    return None
+                if resp.status in (400, 401, 403):
+                    body = await resp.text()
+                    LAST_GEMINI_ERROR = f"HTTP {resp.status} on {model}: {body[:140]}"
+                    if "api_key_invalid" in body.lower() or "api key not valid" in body.lower() or resp.status in (401, 403):
+                        _GEMINI_KEY_COOLDOWN[key_id] = time.monotonic() + 3600.0
+                        logger.warning("Gemini key %s invalid/forbidden (%s) — cooling down for 1h", key_id[:8], resp.status)
                         return None
-                    if resp.status != 200:
-                        continue
-                    data = await resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                        if text:
-                            LAST_AI_MS["model"] = model
-                            return text.strip()
+                    continue
+                if resp.status != 200:
+                    body = await resp.text()
+                    LAST_GEMINI_ERROR = f"HTTP {resp.status} on {model}: {body[:120]}"
+                    continue
+                data = await resp.json()
+                candidates = data.get("candidates", [])
+                if candidates:
+                    text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    if text:
+                        LAST_AI_MS["model"] = model
+                        return text.strip()
+        except asyncio.TimeoutError:
+            LAST_GEMINI_ERROR = f"Timeout on {model}"
+            continue
         except Exception as e:
+            LAST_GEMINI_ERROR = f"{type(e).__name__}: {str(e)[:150]}"
             logger.exception("Gemini %s failed: %s", model, e)
             continue
     return None
@@ -361,6 +408,7 @@ async def _call_groq_stream(prompt: str, system_prompt: str, api_key: str, on_ch
     MODELS = [
         "openai/gpt-oss-20b",
         "qwen/qwen3.6-27b",
+        "llama-3.3-70b-versatile",
     ]
     headers = {
         "Authorization": f"Bearer {api_key}",
