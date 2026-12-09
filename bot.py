@@ -452,6 +452,7 @@ async def main() -> None:
     dp.include_router(channels.channel_router)
     dp.message.middleware(BotActiveMiddleware())
     dp.callback_query.middleware(BotActiveMiddleware())
+    dp.poll_answer.middleware(BotActiveMiddleware())
     dp.message.middleware(SubscriptionMiddleware())
     dp.message.middleware(ThrottlingMiddleware(rate_limit=0.25))
 

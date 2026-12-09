@@ -318,6 +318,10 @@ async def ban_user_handler(callback: CallbackQuery) -> None:
             await callback.answer("❌ ليس لديك صلاحية حظر المستخدمين.", show_alert=True)
             return
 
+    if user_id in settings.admin_ids:
+        await callback.answer("لا يمكن حظر المالك الأساسي للبوت.", show_alert=True)
+        return
+
     success = await ban_user(user_id)
     user = await get_user(user_id)
     user_name = user.full_name if user else str(user_id)
@@ -330,7 +334,45 @@ async def ban_user_handler(callback: CallbackQuery) -> None:
             target_id=user_id,
             target_name=user_name,
         )
-        await callback.message.answer(f"✅ تم حظر المستخدم {user_name} بنجاح.", parse_mode=None)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="إلغاء حظر", callback_data=f"unban:{user_id}")
+        ]])
+        await callback.message.answer(
+            f"✅ تم حظر المستخدم {html_mod.escape(user_name)} (<code>{user_id}</code>) بنجاح، ولن يستجيب له البوت نهائياً.",
+            reply_markup=kb,
+        )
+    else:
+        await callback.message.answer("❌ لم يتم العثور على المستخدم.")
+    await callback.answer()
+
+
+@router.callback_query(AdminFilter(), F.data.startswith("unban:"))
+async def unban_user_inline_handler(callback: CallbackQuery) -> None:
+    _, user_id = callback.data.split(":", 1)
+    user_id = int(user_id)
+    admin_id = callback.from_user.id
+
+    if admin_id not in settings.admin_ids:
+        perms = await get_admin_permissions(admin_id)
+        if not perms or not perms["can_ban"]:
+            await callback.answer("❌ ليس لديك صلاحية إلغاء حظر المستخدمين.", show_alert=True)
+            return
+
+    success = await unban_user(user_id)
+    user = await get_user(user_id)
+    user_name = user.full_name if user else str(user_id)
+    if success:
+        await save_admin_action(
+            admin_id=admin_id,
+            admin_name=callback.from_user.full_name or "مشرف",
+            action_type="unban",
+            details=f"إلغاء حظر المستخدم {user_name}",
+            target_id=user_id,
+            target_name=user_name,
+        )
+        await callback.message.answer(
+            f"✅ تم إلغاء حظر المستخدم {html_mod.escape(user_name)} (<code>{user_id}</code>)."
+        )
     else:
         await callback.message.answer("❌ لم يتم العثور على المستخدم.")
     await callback.answer()
@@ -809,33 +851,61 @@ async def list_users(message: Message) -> None:
     await show_users_list(message)
 
 
-async def show_users_list(target, search: str = "") -> None:
+async def show_users_list(target, search: str = "", limit: int = 40) -> None:
     from database.crud import get_all_users
     all_users = await get_all_users()
     if search:
-        users = [u for u in all_users if search.lower() in u.full_name.lower() or str(u.user_id) == search or (u.username and search.lower() in u.username.lower())]
+        q_low = search.lower()
+        users = [
+            u for u in all_users
+            if q_low in (u.full_name or "").lower()
+            or str(u.user_id) == search
+            or (u.username and q_low in u.username.lower())
+        ]
     else:
         users = all_users
     if not users:
-        await target.answer("📋 لا يوجد مستخدمين.")
+        await target.answer("📋 لا يوجد مستخدمون مطابقون.")
         return
+
+    banned_total = sum(1 for u in all_users if u.is_banned)
+    display_users = users if search else users[-limit:]
     lines = []
-    for u in users:
+    for u in display_users:
         status = "🚫" if u.is_banned else "✅"
-        role = "👑" if u.user_id in settings.admin_ids else "👤"
+        role = "👑" if (u.user_id in settings.admin_ids or u.is_admin) else "👤"
         safe_name = html_mod.escape(u.full_name or "غير معروف")
         username_part = f" (@{html_mod.escape(u.username)})" if u.username else ""
-        lines.append(f"{role} {safe_name}{username_part} - {u.user_id} {status}")
-    total = len(lines)
-    header = f"📋 قائمة المستخدمين ({total}):\n"
+        lines.append(f"{role} {safe_name}{username_part} — <code>{u.user_id}</code> {status}")
+
+    if search:
+        header = f"🔍 نتائج البحث ({len(users)}):\n\n"
+    else:
+        shown_note = f" (عرض آخر {len(display_users)})" if len(all_users) > len(display_users) else ""
+        header = f"📋 المستخدمون: <b>{len(all_users)}</b> | المحظورون: <b>{banned_total}</b>{shown_note}\n\n"
+
+    inline_kb = None
+    if search and 1 <= len(users) <= 10:
+        builder = InlineKeyboardBuilder()
+        for u in users:
+            if u.user_id in settings.admin_ids:
+                continue
+            short_name = (u.full_name or str(u.user_id))[:18]
+            if u.is_banned:
+                builder.button(text=f"إلغاء حظر {short_name}", callback_data=f"unban:{u.user_id}")
+            else:
+                builder.button(text=f"حظر {short_name}", callback_data=f"ban:{u.user_id}")
+        builder.adjust(1)
+        inline_kb = builder.as_markup()
+
     chunk = header
-    for line in lines:
-        if len(chunk) + len(line) + 1 > 4000:
+    for idx, line in enumerate(lines):
+        if len(chunk) + len(line) + 1 > 3900:
             await target.answer(chunk)
             chunk = ""
         chunk += line + "\n"
     if chunk:
-        await target.answer(chunk)
+        await target.answer(chunk, reply_markup=inline_kb)
 
 
 # ─── رجوع للقائمة الرئيسية ───
@@ -873,6 +943,10 @@ async def back_to_main(message: Message, state: FSMContext) -> None:
     if cur == "ReviewState:browsing":
         await state.clear()
         await message.answer("🔧 القائمة الرئيسية:", reply_markup=await admin_main_keyboard(message.from_user.id))
+        return
+    if cur in ("BanUserState:waiting_for_id", "UnbanUserState:waiting_for_id", "UserSearchState:waiting_for_query"):
+        await state.clear()
+        await message.answer("📋 إدارة المستخدمين:", reply_markup=users_management_keyboard())
         return
     data = await state.get_data()
     if data.get("in_errors_view"):
@@ -1686,11 +1760,32 @@ async def stats_kb(message: Message) -> None:
     await show_stats(message)
 
 
+@router.message(PermissionFilter("can_ban"), F.text == "المحظورين")
+async def list_banned_users_kb(message: Message) -> None:
+    from database.crud import get_all_users
+    users = await get_all_users()
+    banned = [u for u in users if u.is_banned]
+    if not banned:
+        await message.answer("لا يوجد مستخدمون محظورون حالياً.", reply_markup=users_management_keyboard())
+        return
+    lines = [f"🚫 <b>قائمة المحظورين ({len(banned)}):</b>\n"]
+    builder = InlineKeyboardBuilder()
+    for u in banned[:30]:
+        safe_name = html_mod.escape(u.full_name or "بدون اسم")
+        uname = f" (@{html_mod.escape(u.username)})" if u.username else ""
+        lines.append(f"• {safe_name}{uname} — <code>{u.user_id}</code>")
+        builder.button(text=f"إلغاء حظر {(u.full_name or str(u.user_id))[:18]}", callback_data=f"unban:{u.user_id}")
+    if len(banned) > 30:
+        lines.append(f"\n... ويوجد {len(banned) - 30} محظور إضافي (استخدم بحث عن مستخدم).")
+    builder.adjust(1)
+    await message.answer("\n".join(lines), reply_markup=builder.as_markup())
+
+
 @router.message(PermissionFilter("can_ban"), F.text == "حظر مستخدم")
 async def ban_user_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(BanUserState.waiting_for_id)
     await message.answer(
-        "🔒 أرسل معرف المستخدم (User ID) الذي تريد حظره:",
+        "🔒 أرسل معرف المستخدم (User ID) أو اليوزر (@username) الذي تريد حظره:",
         reply_markup=cancel_keyboard(),
     )
 
@@ -1699,7 +1794,7 @@ async def ban_user_kb(message: Message, state: FSMContext) -> None:
 async def unban_user_kb(message: Message, state: FSMContext) -> None:
     await state.set_state(UnbanUserState.waiting_for_id)
     await message.answer(
-        "🔓 أرسل معرف المستخدم (User ID) الذي تريد إلغاء حظره:",
+        "🔓 أرسل معرف المستخدم (User ID) أو اليوزر (@username) الذي تريد إلغاء حظره:",
         reply_markup=cancel_keyboard(),
     )
 
@@ -1707,7 +1802,7 @@ async def unban_user_kb(message: Message, state: FSMContext) -> None:
 @router.message(PermissionFilter("can_ban"), F.text == "إلغاء حظر الجميع")
 async def unban_all_kb(message: Message) -> None:
     count = await unban_all_users()
-    await message.answer(f"✅ تم إلغاء حظر {count} مستخدمين.")
+    await message.answer(f"✅ تم إلغاء حظر {count} مستخدمين.", reply_markup=users_management_keyboard())
 
 
 @router.message(PermissionFilter("can_ban"), F.text == "بحث عن مستخدم")
@@ -1721,11 +1816,12 @@ async def search_user_kb(message: Message, state: FSMContext) -> None:
 
 @router.message(UserSearchState.waiting_for_query, PermissionFilter("can_ban"))
 async def search_user_show(message: Message, state: FSMContext) -> None:
-    query = message.text.strip()
+    query = (message.text or "").strip()
     if query.startswith("@"):
         query = query[1:]
-    await show_users_list(message, search=query)
     await state.clear()
+    await show_users_list(message, search=query)
+    await message.answer("📋 إدارة المستخدمين:", reply_markup=users_management_keyboard())
 
 
 @router.message(PermissionFilter("can_manage"), F.text == "إضافة رد")
@@ -1859,23 +1955,59 @@ async def ban_user_start(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+async def _resolve_user_target(raw: str) -> int | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("@"):
+        uname = s[1:].lower()
+        all_u = await get_all_users()
+        for u in all_u:
+            if u.username and u.username.lower() == uname:
+                return u.user_id
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
 @router.message(BanUserState.waiting_for_id, PermissionFilter("can_ban"))
 async def ban_user_confirm(message: Message, state: FSMContext) -> None:
-    try:
-        target_id = int(message.text.strip())
-    except ValueError:
-        await message.answer("❌ معرف غير صالح.")
+    target_id = await _resolve_user_target(message.text or "")
+    if target_id is None:
+        await message.answer("❌ معرف أو @username غير صالح (أو اضغط رجوع للإلغاء).")
+        return
+    if target_id in settings.admin_ids:
+        await state.clear()
+        await message.answer("❌ لا يمكن حظر المالك الأساسي للبوت.", reply_markup=users_management_keyboard())
         return
     success = await ban_user(target_id)
-    await message.answer(f"✅ تم حظر المستخدم {target_id}." if success else "❌ المستخدم غير موجود.")
     await state.clear()
+    if success:
+        user = await get_user(target_id)
+        user_name = user.full_name if user else str(target_id)
+        await save_admin_action(
+            admin_id=message.from_user.id,
+            admin_name=message.from_user.full_name or "مشرف",
+            action_type="ban",
+            details=f"حظر المستخدم {user_name}",
+            target_id=target_id,
+            target_name=user_name,
+        )
+        await message.answer(
+            f"✅ تم حظر المستخدم {html_mod.escape(user_name)} (<code>{target_id}</code>).\nلن يرد عليه البوت نهائياً.",
+            reply_markup=users_management_keyboard(),
+        )
+    else:
+        await message.answer("❌ تعذر حظر المستخدم.", reply_markup=users_management_keyboard())
 
 
 @router.callback_query(PermissionFilter("can_ban"), F.data == "unban_user:start")
 async def unban_user_start(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(UnbanUserState.waiting_for_id)
     await callback.message.answer(
-        "🔓 أرسل معرف المستخدم (User ID) الذي تريد إلغاء حظره:",
+        "🔓 أرسل معرف المستخدم (User ID) أو اليوزر (@username) الذي تريد إلغاء حظره:",
         reply_markup=cancel_keyboard(),
     )
     await callback.answer()
@@ -1883,12 +2015,12 @@ async def unban_user_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(UnbanUserState.waiting_for_id, PermissionFilter("can_ban"))
 async def unban_user_confirm(message: Message, state: FSMContext) -> None:
-    try:
-        target_id = int(message.text.strip())
-    except ValueError:
-        await message.answer("❌ معرف غير صالح.")
+    target_id = await _resolve_user_target(message.text or "")
+    if target_id is None:
+        await message.answer("❌ معرف أو @username غير صالح (أو اضغط رجوع للإلغاء).")
         return
     success = await unban_user(target_id)
+    await state.clear()
     if success:
         user = await get_user(target_id)
         user_name = user.full_name if user else str(target_id)
@@ -1900,10 +2032,12 @@ async def unban_user_confirm(message: Message, state: FSMContext) -> None:
             target_id=target_id,
             target_name=user_name,
         )
-        await message.answer(f"✅ تم إلغاء حظر المستخدم {user_name}.")
+        await message.answer(
+            f"✅ تم إلغاء حظر المستخدم {html_mod.escape(user_name)} (<code>{target_id}</code>).",
+            reply_markup=users_management_keyboard(),
+        )
     else:
-        await message.answer("❌ المستخدم غير موجود.")
-    await state.clear()
+        await message.answer("❌ المستخدم غير موجود.", reply_markup=users_management_keyboard())
 
 
 # ─── إرسال رسالة مباشرة للمستخدم ───
@@ -2029,7 +2163,7 @@ async def _send_broadcast_preview(bot, chat_id: int, user_id: int) -> None:
 
 async def _run_broadcast_bg(bot, admin_chat_id: int, admin_id: int, from_chat: int, msg_ids: list[int]) -> None:
     from database.crud import get_all_users
-    users = await get_all_users()
+    users = [u for u in await get_all_users() if not u.is_banned]
     sent = 0
     failed = 0
     status_msg = await bot.send_message(

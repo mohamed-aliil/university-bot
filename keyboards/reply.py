@@ -265,7 +265,7 @@ def admins_management_keyboard() -> ReplyKeyboardMarkup:
 def users_management_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="الإحصائيات")],
+            [KeyboardButton(text="الإحصائيات"), KeyboardButton(text="المحظورين")],
             [KeyboardButton(text="حظر مستخدم"), KeyboardButton(text="إلغاء حظر")],
             [KeyboardButton(text="بحث عن مستخدم"), KeyboardButton(text="إلغاء حظر الجميع")],
             [KeyboardButton(text="رجوع")],

@@ -1,6 +1,7 @@
 from pathlib import Path
 import asyncio
 from sqlalchemy import select, delete, func, text
+from config import settings
 from .database import async_session
 from services.ai_context import clear_ai_context
 from services.ttl_cache import ttl_cache, invalidate_cache, invalidate_cache_key, peek_cache, patch_cache
@@ -474,8 +475,30 @@ async def is_banned(user_id: int) -> bool:
 
 
 async def ban_user(user_id: int) -> bool:
+    if user_id in settings.admin_ids:
+        return False
     user = await update_user(user_id, is_banned=True)
-    return user is not None
+    if user is None:
+        # Allow pre-banning a numeric user_id even before their first /start
+        async with async_session() as session:
+            user = User(user_id=user_id, full_name=str(user_id), username=None, is_banned=True)
+            session.add(user)
+            await session.commit()
+            await session.refresh(user)
+        invalidate_cache_key("get_user", user_id)
+        invalidate_cache("get_stats")
+    # Immediately stop any active quiz session / background batch polls for this user
+    try:
+        from handlers.quiz import _cleanup_session
+        _cleanup_session(user_id)
+    except Exception:
+        pass
+    try:
+        from handlers.ai import _USER_CHAT_HISTORY
+        _USER_CHAT_HISTORY.pop(user_id, None)
+    except Exception:
+        pass
+    return True
 
 
 async def unban_user(user_id: int) -> bool:
