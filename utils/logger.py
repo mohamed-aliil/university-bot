@@ -22,7 +22,15 @@ def extract_project_location(tb_obj=None, stack_frames=None) -> str:
     proj_frames = []
     for fr in frames:
         fn = os.path.abspath(fr.filename)
-        if fn.startswith(_PROJECT_ROOT) and os.path.basename(fn) != "logger.py":
+        norm_fn = fn.replace("\\", "/")
+        if (
+            fn.startswith(_PROJECT_ROOT)
+            and "/.venv/" not in norm_fn
+            and "/venv/" not in norm_fn
+            and "site-packages" not in norm_fn
+            and os.path.basename(fn) != "logger.py"
+            and not (os.path.basename(fn) == "bot.py" and fr.name == "__call__")
+        ):
             rel = os.path.relpath(fn, _PROJECT_ROOT)
             proj_frames.append(f"{rel}:{fr.lineno} in {fr.name}()")
     if proj_frames:

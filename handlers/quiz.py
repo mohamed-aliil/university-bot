@@ -6,12 +6,14 @@ import time
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputPollOption,
     KeyboardButton,
     Message,
     PollAnswer,
@@ -76,8 +78,9 @@ from services.quiz_service import (
 logger = logging.getLogger(__name__)
 router = Router()
 
-# ─── Runtime state for active sequential quiz sessions ───
+# ─── Runtime state for active sequential & batch quiz sessions ───
 _ACTIVE_SESSIONS: dict[int, dict[str, Any]] = {}
+_BATCH_TASKS: dict[int, asyncio.Task] = {}
 _POLL_TO_USER: dict[str, int] = {}
 _USER_PREFS: dict[int, dict[str, Any]] = {}
 _JSON_BUFFERS: dict[int, dict[str, Any]] = {}
@@ -117,16 +120,88 @@ def _back_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True)
 
 
-def _cleanup_session(user_id: int) -> None:
+def _cleanup_session(user_id: int) -> bool:
+    """Cancel any active sequential session or background batch task. Returns True if anything was active."""
+    had_active = False
+    btask = _BATCH_TASKS.pop(user_id, None)
+    if btask and not btask.done():
+        btask.cancel()
+        had_active = True
     sess = _ACTIVE_SESSIONS.pop(user_id, None)
-    if not sess:
-        return
-    task = sess.get("timeout_task")
-    if task and not task.done():
-        task.cancel()
-    pid = sess.get("current_poll_id")
-    if pid:
-        _POLL_TO_USER.pop(pid, None)
+    if sess:
+        had_active = True
+        task = sess.get("timeout_task")
+        if task and not task.done():
+            task.cancel()
+        pid = sess.get("current_poll_id")
+        if pid:
+            _POLL_TO_USER.pop(pid, None)
+    return had_active
+
+
+async def _safe_send_html_msg(bot: Bot, chat_id: int | str, html_text: str, protect_content: bool = False):
+    for _ in range(3):
+        try:
+            return await bot.send_message(
+                chat_id=chat_id,
+                text=html_text,
+                parse_mode="HTML",
+                protect_content=protect_content,
+            )
+        except TelegramRetryAfter as flood_exc:
+            await asyncio.sleep(float(flood_exc.retry_after) + 0.5)
+        except TelegramForbiddenError:
+            raise
+
+
+async def _safe_send_poll(
+    bot: Bot,
+    *,
+    chat_id: int | str,
+    question: str,
+    options: list[str],
+    correct_option_id: int,
+    explanation: str | None = None,
+    is_anonymous: bool = False,
+    open_period: int | None = None,
+    protect_content: bool = False,
+):
+    """Send a Telegram quiz poll with plain-text parse mode on question, options, and explanation
+    (safe for C/C++ `<include>`, `<stdio.h>`, HTML tags, math `<`/`>`), plus automatic FloodWait retry."""
+    clean_options = [InputPollOption(text=str(opt), text_parse_mode=None) for opt in options]
+    cur_exp = explanation
+    cur_timer = open_period
+    for attempt in range(4):
+        try:
+            return await bot.send_poll(
+                chat_id=chat_id,
+                question=question,
+                question_parse_mode=None,
+                options=clean_options,
+                type="quiz",
+                correct_option_id=correct_option_id,
+                explanation=cur_exp,
+                explanation_parse_mode=None,
+                is_anonymous=is_anonymous,
+                open_period=cur_timer,
+                protect_content=protect_content,
+            )
+        except TelegramRetryAfter as flood_exc:
+            await asyncio.sleep(float(flood_exc.retry_after) + 0.5)
+            continue
+        except TelegramForbiddenError:
+            raise
+        except Exception as poll_exc:
+            if cur_exp is not None or cur_timer is not None:
+                logger.error(
+                    "send_poll retrying without explanation/timer (chat=%s): %s",
+                    chat_id,
+                    poll_exc,
+                )
+                cur_exp = None
+                cur_timer = None
+                continue
+            raise
 
 
 # ─── FSM States ───
@@ -1201,27 +1276,35 @@ async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | in
             header += f"\n\n{html_mod.escape(branding)}"
         await bot.send_message(chat_id=chat_target, text=header, protect_content=protect)
 
+        sent_count = 0
         for idx, q in enumerate(questions):
-            if q.get("code"):
-                await bot.send_message(
+            try:
+                if q.get("code"):
+                    await _safe_send_html_msg(
+                        bot,
+                        chat_target,
+                        format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
+                        protect_content=protect,
+                    )
+                    await asyncio.sleep(0.25)
+                await _safe_send_poll(
+                    bot,
                     chat_id=chat_target,
-                    text=format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
-                    parse_mode="HTML",
+                    question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
+                    options=q["options"],
+                    correct_option_id=q["answer"],
+                    explanation=format_poll_explanation(q["explanation"], e_brand),
+                    is_anonymous=True,
                     protect_content=protect,
                 )
-                await asyncio.sleep(0.2)
-            await bot.send_poll(
-                chat_id=chat_target,
-                question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
-                options=q["options"],
-                type="quiz",
-                correct_option_id=q["answer"],
-                explanation=format_poll_explanation(q["explanation"], e_brand),
-                is_anonymous=True,
-                protect_content=protect,
-            )
-            await asyncio.sleep(0.6)
-        return True, f"تم نشر {len(questions)} سؤال في القناة بنجاح."
+                sent_count += 1
+                await asyncio.sleep(0.65 if idx < 18 else 1.1)
+            except TelegramForbiddenError:
+                raise
+            except Exception as q_exc:
+                logger.exception("Channel publish skipped question %d of quiz %s: %s", idx + 1, quiz_id, q_exc)
+                continue
+        return True, f"تم نشر {sent_count} من أصل {len(questions)} سؤال في القناة بنجاح."
     except Exception as e:
         logger.exception("Failed publishing quiz %s to %s: %s", quiz_id, target_chat, e)
         return False, f"فشل النشر في القناة:\n{e}"
@@ -1239,10 +1322,17 @@ async def quiz_pub_execute(callback: CallbackQuery) -> None:
         await callback.answer("غير مصرح.", show_alert=True)
         return
     _, qid_str, channel_id = callback.data.split(":", 2)
-    await callback.message.edit_text("جاري نشر الكويز في القناة...")
+    await callback.message.edit_text("جاري نشر الكويز في القناة في الخلفية...")
     await callback.answer()
-    ok, msg = await _publish_quiz_to_channel(callback.bot, int(qid_str), channel_id)
-    await callback.message.edit_text(html_mod.escape(msg))
+
+    async def _bg_pub() -> None:
+        _, msg = await _publish_quiz_to_channel(callback.bot, int(qid_str), channel_id)
+        try:
+            await callback.message.edit_text(html_mod.escape(msg))
+        except Exception:
+            await callback.bot.send_message(callback.from_user.id, html_mod.escape(msg))
+
+    asyncio.create_task(_bg_pub())
 
 
 @router.callback_query(F.data.startswith("qpub_custom:"))
@@ -1276,11 +1366,18 @@ async def quiz_pub_custom_send(message: Message, state: FSMContext) -> None:
     if not target or not qid:
         await message.answer("أرسل معرف قناة صالح.")
         return
-    status_msg = await message.answer("جاري نشر الكويز في القناة...")
-    ok, msg = await _publish_quiz_to_channel(message.bot, qid, target)
-    await status_msg.edit_text(html_mod.escape(msg))
+    status_msg = await message.answer("جاري نشر الكويز في القناة في الخلفية...")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, data.get("folder_id"))
+
+    async def _bg_custom_pub() -> None:
+        _, msg = await _publish_quiz_to_channel(message.bot, qid, target)
+        try:
+            await status_msg.edit_text(html_mod.escape(msg))
+        except Exception:
+            await message.answer(html_mod.escape(msg))
+
+    asyncio.create_task(_bg_custom_pub())
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1328,6 +1425,8 @@ async def quiz_student_stop_btn(message: Message, state: FSMContext) -> None:
         score = sess["score"]
         _cleanup_session(user_id)
         await message.answer(f"تم إيقاف الاختبار. أجبت على {done} سؤال (صحيح: {score}).")
+    elif _cleanup_session(user_id):
+        await message.answer("تم إيقاف إرسال أسئلة الاختبار.")
     else:
         await message.answer("لا يوجد اختبار نشط حالياً.")
 
@@ -1485,41 +1584,25 @@ async def _send_next_poll(bot: Bot, user_id: int) -> None:
             sent = None
             try:
                 if q.get("code"):
-                    await bot.send_message(
-                        chat_id=sess["chat_id"],
-                        text=format_code_block_html(q["code"], q.get("lang"), idx + 1, total),
-                        parse_mode="HTML",
+                    await _safe_send_html_msg(
+                        bot,
+                        sess["chat_id"],
+                        format_code_block_html(q["code"], q.get("lang"), idx + 1, total),
                         protect_content=protect,
                     )
                     await asyncio.sleep(0.15)
                 exp_formatted = format_poll_explanation(q["explanation"], e_brand)
-                try:
-                    sent = await bot.send_poll(
-                        chat_id=sess["chat_id"],
-                        question=format_poll_question(q["q"], idx + 1, total, q_brand),
-                        options=q["options"],
-                        type="quiz",
-                        correct_option_id=q["answer"],
-                        explanation=exp_formatted,
-                        is_anonymous=False,
-                        open_period=timer if timer >= 5 else None,
-                        protect_content=protect,
-                    )
-                except Exception as poll_exc:
-                    # Retry without explanation/open_period if Telegram rejected entity/length
-                    logger.error(
-                        "send_poll retry without explanation on q %d (quiz=%s, user=%s): %s",
-                        idx + 1, sess.get("quiz_id"), user_id, poll_exc,
-                    )
-                    sent = await bot.send_poll(
-                        chat_id=sess["chat_id"],
-                        question=format_poll_question(q["q"], idx + 1, total, None),
-                        options=q["options"],
-                        type="quiz",
-                        correct_option_id=q["answer"],
-                        is_anonymous=False,
-                        protect_content=protect,
-                    )
+                sent = await _safe_send_poll(
+                    bot,
+                    chat_id=sess["chat_id"],
+                    question=format_poll_question(q["q"], idx + 1, total, q_brand),
+                    options=q["options"],
+                    correct_option_id=q["answer"],
+                    explanation=exp_formatted,
+                    is_anonymous=False,
+                    open_period=timer if timer >= 5 else None,
+                    protect_content=protect,
+                )
             except Exception as e:
                 logger.exception("Error sending quiz poll q %d for user %s: %s", idx + 1, user_id, e)
                 # Skip corrupted question instead of aborting the whole quiz
@@ -1663,40 +1746,68 @@ async def _start_quiz_session(
     _cleanup_session(user_id)
 
     if mode == "batch":
+        stop_batch_kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="إيقاف الاختبار")]],
+            resize_keyboard=True,
+        )
         await bot.send_message(
             chat_id,
             f"<b>{html_mod.escape(quiz.title)}</b> ({len(questions)} سؤال)\n"
-            "جاري إرسال جميع الأسئلة الآن:",
+            "جاري إرسال جميع الأسئلة الآن (يمكنك الضغط على إيقاف الاختبار بالأسفل لإيقاف الإرسال والرجوع):",
+            reply_markup=stop_batch_kb,
         )
-        for idx, q in enumerate(questions):
+
+        async def _deliver_batch() -> None:
+            sent_ok = 0
             try:
-                if q.get("code"):
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
-                        parse_mode="HTML",
-                        protect_content=protect,
-                    )
-                    await asyncio.sleep(0.2)
-                await bot.send_poll(
-                    chat_id=chat_id,
-                    question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
-                    options=q["options"],
-                    type="quiz",
-                    correct_option_id=q["answer"],
-                    explanation=format_poll_explanation(q["explanation"], e_brand),
-                    is_anonymous=False,
-                    protect_content=protect,
+                for idx, q in enumerate(questions):
+                    try:
+                        if q.get("code"):
+                            await _safe_send_html_msg(
+                                bot,
+                                chat_id,
+                                format_code_block_html(q["code"], q.get("lang"), idx + 1, len(questions)),
+                                protect_content=protect,
+                            )
+                            await asyncio.sleep(0.2)
+                        await _safe_send_poll(
+                            bot,
+                            chat_id=chat_id,
+                            question=format_poll_question(q["q"], idx + 1, len(questions), q_brand),
+                            options=q["options"],
+                            correct_option_id=q["answer"],
+                            explanation=format_poll_explanation(q["explanation"], e_brand),
+                            is_anonymous=False,
+                            protect_content=protect,
+                        )
+                        sent_ok += 1
+                        await asyncio.sleep(0.45 if idx < 18 else 0.85)
+                    except asyncio.CancelledError:
+                        raise
+                    except TelegramForbiddenError:
+                        return
+                    except Exception as e:
+                        logger.exception(
+                            "Batch quiz send_poll error on q %d/%d (quiz=%s, user=%s): %s",
+                            idx + 1, len(questions), quiz.id, user_id, e,
+                        )
+                        continue
+                builder = InlineKeyboardBuilder()
+                builder.button(text="إعادة الكويز", callback_data=f"qrun:start:{quiz.id}")
+                builder.button(text="إعادة عشوائي", callback_data=f"qrun:start_shuf:{quiz.id}")
+                builder.adjust(2)
+                await bot.send_message(
+                    chat_id,
+                    f"تم إرسال جميع أسئلة الكويز ({sent_ok}/{len(questions)}). بالتوفيق.",
+                    reply_markup=builder.as_markup(),
                 )
-                await asyncio.sleep(0.55)
-            except Exception as e:
-                logger.exception("Batch quiz send_poll error for user %s: %s", user_id, e)
-                break
-        builder = InlineKeyboardBuilder()
-        builder.button(text="إعادة الكويز", callback_data=f"qrun:start:{quiz.id}")
-        builder.button(text="إعادة عشوائي", callback_data=f"qrun:start_shuf:{quiz.id}")
-        builder.adjust(2)
-        await bot.send_message(chat_id, "تم إرسال جميع أسئلة الكويز. بالتوفيق.", reply_markup=builder.as_markup())
+            except asyncio.CancelledError:
+                return
+            finally:
+                if _BATCH_TASKS.get(user_id) is asyncio.current_task():
+                    _BATCH_TASKS.pop(user_id, None)
+
+        _BATCH_TASKS[user_id] = asyncio.create_task(_deliver_batch())
         return
 
     _ACTIVE_SESSIONS[user_id] = {

@@ -373,8 +373,8 @@ async def _report_error(bot, dp, update, e: Exception) -> None:
 
 
 class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
-    """Global safety net: if any outgoing message fails Telegram HTML entity parsing,
-    log exact caller location to ErrorLog, strip HTML tags, disable parse_mode, and retry cleanly."""
+    """Global safety net: if any outgoing message or poll fails Telegram HTML entity parsing,
+    log exact caller location to ErrorLog, strip HTML tags, disable all parse_mode fields, and retry cleanly."""
     _TAG_RE = _re.compile(r"</?[a-zA-Z][^>]*>")
 
     async def __call__(self, make_request, bot: Bot, method):
@@ -384,7 +384,15 @@ class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
             if "can't parse entities" not in str(exc).lower():
                 raise
             caller_loc = extract_project_location(stack_frames=traceback.extract_stack())
-            raw_sample = (getattr(method, "text", None) or getattr(method, "caption", None) or "")[:300]
+            sample_parts = []
+            for attr in ("text", "caption", "question", "explanation"):
+                val = getattr(method, attr, None)
+                if val:
+                    sample_parts.append(f"{attr}={str(val)[:120]}")
+            if getattr(method, "options", None):
+                opts_preview = [getattr(o, "text", str(o)) for o in method.options]
+                sample_parts.append(f"options={str(opts_preview)[:180]}")
+            raw_sample = " | ".join(sample_parts)[:350]
             target_chat = getattr(method, "chat_id", None)
             uid = int(target_chat) if isinstance(target_chat, int) and target_chat > 0 else None
             detail = (
@@ -401,13 +409,26 @@ class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
                 )
             except Exception:
                 pass
-            retry_kwargs = {"parse_mode": None}
+            fields = getattr(type(method), "model_fields", {})
+            retry_kwargs = {}
+            for pm_field in ("parse_mode", "question_parse_mode", "explanation_parse_mode"):
+                if pm_field in fields:
+                    retry_kwargs[pm_field] = None
             if getattr(method, "text", None):
                 cleaned = self._TAG_RE.sub("", method.text)
                 retry_kwargs["text"] = html_mod.unescape(cleaned)
             if getattr(method, "caption", None):
                 cleaned_cap = self._TAG_RE.sub("", method.caption)
                 retry_kwargs["caption"] = html_mod.unescape(cleaned_cap)
+            if "options" in fields and getattr(method, "options", None):
+                from aiogram.types import InputPollOption
+                retry_kwargs["options"] = [
+                    InputPollOption(
+                        text=html_mod.unescape(getattr(o, "text", str(o))),
+                        text_parse_mode=None,
+                    )
+                    for o in method.options
+                ]
             safe_method = method.model_copy(update=retry_kwargs)
             return await make_request(bot, safe_method)
 
