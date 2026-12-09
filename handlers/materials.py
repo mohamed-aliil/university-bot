@@ -583,8 +583,13 @@ async def _copy_or_forward(bot, user_id: int, fid: int | str, mid: int) -> tuple
                 k in err_s
                 for k in ("message to copy not found", "message to forward not found", "message_id_invalid", "message not found")
             )
-            logger.warning(
-                "copy_message & forward_message failed (%s/%s) for user %s (deleted=%s): copy=%s | fwd=%s",
+            is_user_blocked = any(
+                k in err_s
+                for k in ("bot was blocked", "user is deactivated", "forbidden: bot can't initiate")
+            )
+            log_fn = logger.warning if is_user_blocked else logger.error
+            log_fn(
+                "copy_message & forward_message failed (channel=%s, msg_id=%s) for user %s (deleted=%s): copy=%s | fwd=%s",
                 fid, mid, user_id, is_deleted, copy_exc, fwd_exc,
             )
             return False, is_deleted
@@ -758,7 +763,7 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
             logger.warning("Auto-index forwarded message failed: %s", idx_err)
         return True
     except Exception as e:
-        logger.warning("_extract_and_save_forwarded_message failed: %s", e)
+        logger.exception("_extract_and_save_forwarded_message failed: %s", e)
         return False
 
 
@@ -958,7 +963,7 @@ async def _add_one_link(message: Message, item_id: int, url: str) -> bool:
             pass
         return True
     except Exception as e:
-        logger.warning("add_one_link failed for %s: %s", url[:60], e)
+        logger.exception("add_one_link failed for %s: %s", url[:60], e)
         return False
 
 

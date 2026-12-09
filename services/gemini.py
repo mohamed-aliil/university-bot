@@ -101,6 +101,12 @@ async def call_gemini(
         logger.exception("call_gemini failed")
     if not (LAST_GROQ_ERROR or LAST_GEMINI_ERROR or LAST_CALL_ERROR):
         LAST_CALL_ERROR = "no Groq/Gemini keys configured or all providers failed silently"
+    logger.error(
+        "call_gemini exhausted all AI providers (groq=%s | gemini=%s | call=%s)",
+        LAST_GROQ_ERROR or "none",
+        LAST_GEMINI_ERROR or "none",
+        LAST_CALL_ERROR or "none",
+    )
     LAST_AI_MS["ms"] = (time.perf_counter() - t0) * 1000
     return None
 

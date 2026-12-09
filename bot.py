@@ -26,7 +26,7 @@ from database.crud import set_admin, set_permission, get_user, set_bot_active, s
 from database.quiz_crud import sync_quiz_settings_from_db
 from handlers import start, messages, admin, materials, channels, ai, quiz
 from middlewares import ThrottlingMiddleware, SubscriptionMiddleware, BotActiveMiddleware
-from utils.logger import setup_logger
+from utils.logger import setup_logger, extract_project_location
 from keyboards.reply import main_keyboard
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,52 @@ BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://university-bot-8vxq.on
 _WEBHOOK_SECRET = hashlib.sha256(f"nafedha-wh-{settings.BOT_TOKEN}".encode()).hexdigest()[:48]
 
 
+def _install_loop_exception_handler() -> None:
+    loop = asyncio.get_running_loop()
+
+    def _handler(lp: asyncio.AbstractEventLoop, context: dict) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, asyncio.CancelledError):
+            return
+        msg = context.get("message", "Unhandled asyncio background exception")
+        task = context.get("task") or context.get("future")
+        task_name = ""
+        if task is not None:
+            coro = getattr(task, "get_coro", lambda: None)()
+            coro_name = getattr(coro, "__qualname__", None) or getattr(coro, "__name__", None) or ""
+            tname = getattr(task, "get_name", lambda: "")()
+            task_name = f"{tname} ({coro_name})".strip()
+        loc = "unknown"
+        tb_str = ""
+        if exc is not None:
+            loc = extract_project_location(tb_obj=exc.__traceback__)
+            tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+            tb_str = "".join(tb_lines)[-2800:]
+            err_title = f"{type(exc).__name__}: {exc}"
+        else:
+            err_title = str(msg)
+        detail = (
+            f"النوع: {err_title}\n"
+            f"الموقع الدقيق: {loc}\n"
+            f"المهمة الخلفية: {task_name or msg}"
+        )
+        logger.error(
+            "Asyncio background task error [%s]: %s",
+            loc,
+            err_title,
+            exc_info=exc,
+            extra={"skip_db_bridge": True},
+        )
+        try:
+            lp.create_task(save_error_db("asyncio_bg_task", detail[:2000], traceback=tb_str or None))
+        except Exception:
+            pass
+
+    loop.set_exception_handler(_handler)
+
+
 async def on_startup(app: web.Application) -> None:
+    _install_loop_exception_handler()
     bot = app["bot"]
     dp = app["dp"]
     await init_db()
@@ -92,11 +137,13 @@ async def webhook_handler(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     dp = request.app["dp"]
     update: Update | None = None
+    body = b""
     try:
         body = await request.read()
         update = Update.model_validate(json.loads(body))
     except Exception as e:
-        logger.exception("Webhook parse error: %s", e)
+        raw_preview = body.decode("utf-8", errors="replace")[:250]
+        logger.exception("Webhook parse error (payload=%s): %s", raw_preview, e)
         return web.Response(status=200)
 
     app = request.app
@@ -110,42 +157,102 @@ _chat_locks_guard = asyncio.Lock()
 _SLOW_MS = 3000
 
 
-def _update_summary(update: Update) -> str:
-    if update.message:
-        m = update.message
-        who = (m.from_user.full_name or m.from_user.username or str(m.from_user.id)) if m.from_user else "?"
-        uid = m.from_user.id if m.from_user else "?"
-        txt = (m.text or m.caption or "")[:60]
-        return f"رسالة من {who} (id:{uid}, chat:{m.chat.id}): {txt or m.content_type}"
+def _update_summary(update: Update | None) -> str:
+    if update is None:
+        return "بدون تحديث (None)"
+    msg = update.message or update.edited_message
+    if msg:
+        prefix = "تعديل رسالة" if update.edited_message else "رسالة"
+        who = (msg.from_user.full_name or msg.from_user.username or str(msg.from_user.id)) if msg.from_user else "?"
+        uid = msg.from_user.id if msg.from_user else "?"
+        txt = (msg.text or msg.caption or "")[:100]
+        extra_bits = [f"type={msg.content_type}"]
+        if getattr(msg, "document", None) and msg.document.file_name:
+            extra_bits.append(f"file={msg.document.file_name[:40]}")
+        if getattr(msg, "forward_origin", None) or getattr(msg, "forward_from_chat", None):
+            extra_bits.append("forwarded=True")
+        return f"{prefix} من {who} (id:{uid}, chat:{msg.chat.id}, {', '.join(extra_bits)}): {txt or msg.content_type}"
     if update.callback_query:
         c = update.callback_query
         who = (c.from_user.full_name or c.from_user.username or str(c.from_user.id)) if c.from_user else "?"
         uid = c.from_user.id if c.from_user else "?"
-        return f"زر من {who} (id:{uid}): {c.data or ''}"
-    if update.channel_post:
-        return f"منشور قناة: {(update.channel_post.text or '')[:60]}"
-    return update.model_dump(exclude_none=True)
+        cid = c.message.chat.id if c.message else "?"
+        mid = c.message.message_id if c.message else "?"
+        return f"ضغطة زر من {who} (id:{uid}, chat:{cid}, msg:{mid}): {c.data or ''}"
+    if update.poll_answer:
+        pa = update.poll_answer
+        uid = pa.user.id if pa.user else "?"
+        who = (pa.user.full_name or pa.user.username or str(uid)) if pa.user else "?"
+        return f"إجابة كويز (PollAnswer) من {who} (id:{uid}, poll:{pa.poll_id}, options:{pa.option_ids})"
+    ch_post = update.channel_post or update.edited_channel_post
+    if ch_post:
+        return f"منشور قناة (chat:{ch_post.chat.id}, msg:{ch_post.message_id}): {(ch_post.text or ch_post.caption or ch_post.content_type or '')[:80]}"
+    mcm = update.my_chat_member or update.chat_member
+    if mcm:
+        uid = mcm.from_user.id if mcm.from_user else "?"
+        return f"تحديث عضوية (chat:{mcm.chat.id}, user:{uid})"
+    try:
+        return json.dumps(update.model_dump(exclude_none=True), ensure_ascii=False, default=str)[:300]
+    except Exception:
+        return str(update)[:300]
 
 
-def _update_meta(update: Update) -> dict:
-    meta = {"update_type": "unknown", "content_preview": "", "text": ""}
-    if update.message:
-        m = update.message
-        meta["update_type"] = "message"
-        meta["user_id"] = m.from_user.id if m.from_user else None
-        meta["chat_id"] = m.chat.id
-        meta["content"] = (m.text or m.caption or "")[:120] or m.content_type
+def _update_meta(update: Update | None) -> dict:
+    meta = {
+        "update_type": "unknown",
+        "user_id": None,
+        "chat_id": None,
+        "content": "",
+        "content_preview": "",
+        "text": "",
+    }
+    if update is None:
+        return meta
+    msg = update.message or update.edited_message
+    if msg:
+        meta["update_type"] = "edited_message" if update.edited_message else "message"
+        meta["user_id"] = msg.from_user.id if msg.from_user else None
+        meta["chat_id"] = msg.chat.id
+        meta["message_id"] = msg.message_id
+        meta["content_type"] = msg.content_type
+        meta["content"] = (msg.text or msg.caption or "")[:150] or msg.content_type
     elif update.callback_query:
         c = update.callback_query
         meta["update_type"] = "callback_query"
         meta["user_id"] = c.from_user.id if c.from_user else None
         meta["chat_id"] = c.message.chat.id if c.message else None
-        meta["content"] = (c.data or "")[:120]
-    elif update.channel_post:
-        meta["update_type"] = "channel_post"
-        meta["chat_id"] = update.channel_post.chat.id
-        meta["content"] = (update.channel_post.text or "")[:60]
+        meta["message_id"] = c.message.message_id if c.message else None
+        meta["content"] = (c.data or "")[:150]
+    elif update.poll_answer:
+        pa = update.poll_answer
+        meta["update_type"] = "poll_answer"
+        meta["user_id"] = pa.user.id if pa.user else None
+        meta["chat_id"] = pa.user.id if pa.user else None
+        meta["content"] = f"poll={pa.poll_id} opts={pa.option_ids}"
+    elif update.channel_post or update.edited_channel_post:
+        cp = update.channel_post or update.edited_channel_post
+        meta["update_type"] = "edited_channel_post" if update.edited_channel_post else "channel_post"
+        meta["chat_id"] = cp.chat.id
+        meta["message_id"] = cp.message_id
+        meta["content"] = (cp.text or cp.caption or cp.content_type or "")[:120]
+    elif update.my_chat_member or update.chat_member:
+        mcm = update.my_chat_member or update.chat_member
+        meta["update_type"] = "my_chat_member" if update.my_chat_member else "chat_member"
+        meta["user_id"] = mcm.from_user.id if mcm.from_user else None
+        meta["chat_id"] = mcm.chat.id
+        meta["content"] = f"chat={mcm.chat.id}"
     return meta
+
+
+async def _resolve_fsm_state(dp: Dispatcher | None, bot: Bot, chat_id: int | None, user_id: int | None) -> str:
+    if dp is None or not chat_id or not user_id:
+        return "بدون حالة"
+    try:
+        ctx = dp.fsm.resolve_context(bot=bot, chat_id=int(chat_id), user_id=int(user_id))
+        st = await ctx.get_state()
+        return st or "بدون حالة (None)"
+    except Exception:
+        return "غير متاح"
 
 
 def _slow_detail(update: Update, ms: float, ai_ms: float, ai_model: str) -> str:
@@ -211,8 +318,8 @@ async def process_update(app, bot, dp, update, _t0) -> None:
         try:
             await dp.feed_update(bot, update)
         except Exception as e:
-            logger.exception("Webhook error: %s", e)
-            await _report_error(bot, update, e)
+            logger.exception("Webhook error: %s", e, extra={"skip_db_bridge": True})
+            await _report_error(bot, dp, update, e)
         return
     async with lock:
         try:
@@ -228,36 +335,46 @@ async def process_update(app, bot, dp, update, _t0) -> None:
             if ms > _SLOW_MS:
                 await _report_slow(bot, update, ms, ai_ms, ai_model)
         except Exception as e:
-            logger.exception("Webhook error: %s", e)
-            await _report_error(bot, update, e)
+            logger.exception("Webhook error: %s", e, extra={"skip_db_bridge": True})
+            await _report_error(bot, dp, update, e)
 
 
-async def _report_error(bot, update, e: Exception) -> None:
+async def _report_error(bot, dp, update, e: Exception) -> None:
+    loc = extract_project_location(tb_obj=e.__traceback__)
+    meta = _update_meta(update)
+    fsm_state = await _resolve_fsm_state(dp, bot, meta.get("chat_id"), meta.get("user_id"))
+    tb_full = "".join(traceback.format_exception(type(e), e, e.__traceback__))
     try:
         from database.crud import save_error_db
-        meta = _update_meta(update)
+        tech = {**meta, "fsm_state": fsm_state, "exc_type": type(e).__name__, "location": loc}
         detail = (
-            f"❌ {e}\n\n"
-            f"{_update_summary(update)}\n\nTECH_JSON: " + json.dumps(meta, ensure_ascii=False)
+            f"النوع: {type(e).__name__}: {e}\n"
+            f"الموقع الدقيق: {loc}\n"
+            f"حالة المستخدم (FSM): {fsm_state}\n"
+            f"التحديث: {_update_summary(update)}\n"
+            f"TECH_JSON: {json.dumps(tech, ensure_ascii=False)}"
         )
         await save_error_db(
             "webhook",
             detail[:2000],
             user_id=meta.get("user_id"),
-            traceback=traceback.format_exc()[:3000],
+            traceback=tb_full[-2800:],
         )
     except Exception:
         pass
     await _notify_admins(
         bot,
-        f"❌ خطأ أثناء معالجة تحديث:\n{e}\n\n{_update_summary(update)}\n\n"
+        f"❌ خطأ أثناء معالجة تحديث:\n{type(e).__name__}: {e}\n"
+        f"الموقع: {loc}\n"
+        f"الحالة: {fsm_state}\n"
+        f"{_update_summary(update)}\n\n"
         f"انظر سجل الأخطاء للتفاصيل الكاملة.",
     )
 
 
 class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
     """Global safety net: if any outgoing message fails Telegram HTML entity parsing,
-    automatically strip HTML tags, disable parse_mode, and retry cleanly."""
+    log exact caller location to ErrorLog, strip HTML tags, disable parse_mode, and retry cleanly."""
     _TAG_RE = _re.compile(r"</?[a-zA-Z][^>]*>")
 
     async def __call__(self, make_request, bot: Bot, method):
@@ -266,7 +383,24 @@ class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
         except TelegramBadRequest as exc:
             if "can't parse entities" not in str(exc).lower():
                 raise
-            logger.warning("SafeHTML fallback triggered on %s: %s", type(method).__name__, exc)
+            caller_loc = extract_project_location(stack_frames=traceback.extract_stack())
+            raw_sample = (getattr(method, "text", None) or getattr(method, "caption", None) or "")[:300]
+            target_chat = getattr(method, "chat_id", None)
+            uid = int(target_chat) if isinstance(target_chat, int) and target_chat > 0 else None
+            detail = (
+                f"النوع: TelegramBadRequest (تم الإصلاح تلقائياً وإرسال الرسالة بدون HTML)\n"
+                f"الخطأ الأصلي: {exc}\n"
+                f"الموقع الدقيق: {caller_loc}\n"
+                f"الطريقة: {type(method).__name__} (chat_id={target_chat})\n"
+                f"عينة النص المسبب: {raw_sample}"
+            )
+            logger.warning("SafeHTML fallback triggered at %s on %s: %s", caller_loc, type(method).__name__, exc)
+            try:
+                asyncio.get_running_loop().create_task(
+                    save_error_db("HTML_PARSE_FALLBACK", detail[:2000], user_id=uid)
+                )
+            except Exception:
+                pass
             retry_kwargs = {"parse_mode": None}
             if getattr(method, "text", None):
                 cleaned = self._TAG_RE.sub("", method.text)
@@ -343,31 +477,41 @@ async def main() -> None:
 
     @dp.errors()
     async def global_error(event: ErrorEvent) -> None:
-        tb = traceback.format_exception(type(event.exception), event.exception, event.exception.__traceback__)
-        tb_str = "".join(tb[-5:])
-        logger.exception("Unhandled error: %s", event.exception)
+        exc = event.exception
+        loc = extract_project_location(tb_obj=exc.__traceback__)
+        tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
+        tb_full = "".join(tb)
+        tb_short = "".join(tb[-6:])
+        logger.exception("Unhandled error [%s]: %s", loc, exc, extra={"skip_db_bridge": True})
+        meta = _update_meta(event.update)
+        user_id = meta.get("user_id")
+        fsm_state = await _resolve_fsm_state(dp, bot, meta.get("chat_id"), user_id)
         try:
             from database.crud import save_error_db
-            user_id = None
-            if event.update and event.update.message:
-                user_id = event.update.message.from_user.id
-            elif event.update and event.update.callback_query:
-                user_id = event.update.callback_query.from_user.id
-            await save_error_db("global", str(event.exception)[:500], user_id=user_id, traceback=tb_str[:3000])
+            tech = {**meta, "fsm_state": fsm_state, "exc_type": type(exc).__name__, "location": loc}
+            detail = (
+                f"النوع: {type(exc).__name__}: {exc}\n"
+                f"الموقع الدقيق: {loc}\n"
+                f"حالة المستخدم (FSM): {fsm_state}\n"
+                f"التحديث: {_update_summary(event.update)}\n"
+                f"TECH_JSON: {json.dumps(tech, ensure_ascii=False)}"
+            )
+            await save_error_db("global", detail[:2000], user_id=user_id, traceback=tb_full[-2800:])
         except Exception:
             pass
         try:
-            if event.update and event.update.message:
-                user_id = event.update.message.from_user.id
-            elif event.update and event.update.callback_query:
-                user_id = event.update.callback_query.from_user.id
             if user_id and (user_id in settings.admin_ids or await is_admin_user(user_id)):
-                msg = f"⚠️ خطأ:\n\n<code>{html_mod.escape(tb_str[:2000])}</code>"
+                msg = (
+                    f"⚠️ خطأ ({html_mod.escape(type(exc).__name__)}):\n"
+                    f"<b>الموقع:</b> <code>{html_mod.escape(loc)}</code>\n"
+                    f"<b>الحالة:</b> <code>{html_mod.escape(fsm_state)}</code>\n\n"
+                    f"<code>{html_mod.escape(tb_short[:1800])}</code>"
+                )
             else:
                 msg = "⚠️ عذراً، حدث خطأ داخلي. يرجى المحاولة لاحقاً."
             if event.update and event.update.message:
                 await event.update.message.answer(msg)
-            elif event.update and event.update.callback_query:
+            elif event.update and event.update.callback_query and event.update.callback_query.message:
                 await event.update.callback_query.message.answer(msg)
         except Exception:
             pass

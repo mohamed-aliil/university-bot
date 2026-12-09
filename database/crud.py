@@ -158,26 +158,33 @@ def _write_error_log_fallback(source: str, error_text: str, user_id: int | None,
         pass
 
 
-async def get_errors_db(limit: int = 15) -> str:
+async def get_errors_db(limit: int = 20) -> str:
     try:
         async with async_session() as session:
             result = await session.execute(
                 select(ErrorLog).order_by(ErrorLog.created_at.desc()).limit(limit)
             )
-            rows = result.scalars().all()
+            rows = list(result.scalars().all())
             rows.reverse()
     except Exception:
         return "خطأ في قراءة سجل الأخطاء."
 
     if not rows:
-        return "لا توجد أخطاء."
+        return "لا توجد أخطاء مسجلة."
 
     parts = []
     for r in rows:
-        ts = r.created_at.strftime("%Y-%m-%d %H:%M")
-        uid = f" (👤 {r.user_id})" if r.user_id else ""
-        src = f"[{r.source}]" if r.source else ""
-        parts.append(f"[{ts}] {src}{uid}\n{r.error_text or r.traceback or '—'}")
+        ts = r.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        uid = f" | user={r.user_id}" if r.user_id else ""
+        src = f"[{r.source}]" if r.source else "[error]"
+        header = f"━━ [{ts}] {src}{uid} ━━"
+        body = (r.error_text or "").strip()
+        tb = (r.traceback or "").strip()
+        if body and tb and tb not in body:
+            entry = f"{header}\n{body}\n--- Traceback ---\n{tb[-1200:]}"
+        else:
+            entry = f"{header}\n{body or tb or '—'}"
+        parts.append(entry)
 
     return "\n\n".join(parts)
 

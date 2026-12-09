@@ -80,15 +80,48 @@ class BroadcastState(StatesGroup):
 
 
 # ─── Quick error log command (debug) ───
-@router.message(SuperAdminFilter(), F.text == "/errors")
-async def errors_cmd(message: Message) -> None:
-    from database.crud import get_errors_db
+async def _send_formatted_error_log(message: Message, errors: str, title: str = "سجل الأخطاء") -> None:
     from keyboards.reply import errors_view_keyboard
+    raw = (errors or "لا توجد أخطاء مسجلة.").strip()
+    max_raw = 3000
+    if len(raw) <= max_raw:
+        await message.answer(
+            f"<b>{html_mod.escape(title)}:</b>\n\n<code>{html_mod.escape(raw)}</code>",
+            reply_markup=errors_view_keyboard(),
+        )
+        return
+    chunks: list[str] = []
+    cur = ""
+    for block in raw.split("\n\n"):
+        candidate = f"{cur}\n\n{block}" if cur else block
+        if len(candidate) <= max_raw:
+            cur = candidate
+        else:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            if len(block) <= max_raw:
+                cur = block
+            else:
+                for i in range(0, len(block), max_raw):
+                    chunks.append(block[i:i + max_raw])
+    if cur:
+        chunks.append(cur)
+    for idx, ch in enumerate(chunks):
+        is_last = idx == len(chunks) - 1
+        header = f"<b>{html_mod.escape(title)} ({idx + 1}/{len(chunks)}):</b>\n\n"
+        await message.answer(
+            f"{header}<code>{html_mod.escape(ch)}</code>",
+            reply_markup=errors_view_keyboard() if is_last else None,
+        )
+
+
+@router.message(SuperAdminFilter(), F.text == "/errors")
+async def errors_cmd(message: Message, state: FSMContext) -> None:
+    from database.crud import get_errors_db
     errors = await get_errors_db(20)
-    await message.answer(
-        f"📋 آخر 20 خطأ:\n\n<code>{html_mod.escape(errors)}</code>",
-        reply_markup=errors_view_keyboard(),
-    )
+    await state.update_data(in_errors_view=True)
+    await _send_formatted_error_log(message, errors, title="آخر 20 خطأ")
 
 
 class BanUserState(StatesGroup):
@@ -931,6 +964,7 @@ async def panel_button(message: Message, state: FSMContext) -> None:
         await materials_entry(message, state)
     except Exception as e:
         import traceback
+        logger.exception("panel_button error: %s", e)
         await message.answer(f"❌ خطأ: {e}\n\n{traceback.format_exc()[:500]}", parse_mode=None)
 
 
@@ -981,7 +1015,7 @@ async def messages_queue_button(message: Message, state: FSMContext) -> None:
         await show_next_unread(message, state)
     except Exception as e:
         tb = traceback.format_exc()
-        logger.exception("Error in messages_queue_button")
+        logger.exception("Error in messages_queue_button", extra={"skip_db_bridge": True})
         from database.crud import save_error, save_error_db
         save_error("messages_queue_button", tb[-1000:])
         await save_error_db("messages_queue_button", str(e)[:500], user_id=message.from_user.id, traceback=tb[:2000])
@@ -1501,25 +1535,9 @@ async def ai_toggle_visibility(message: Message) -> None:
 @router.message(PermissionFilter("can_view_logs"), F.text.in_(["سجل الأخطاء", "تحديث الأخطاء"]))
 async def errors_log_button(message: Message, state: FSMContext) -> None:
     from database.crud import get_errors_db
-    from keyboards.reply import errors_view_keyboard
-    errors = await get_errors_db(15)
+    errors = await get_errors_db(20)
     await state.update_data(in_errors_view=True)
-    escaped = html_mod.escape(errors or "لا توجد أخطاء مسجلة.")
-    chunk_size = 3800
-    if len(escaped) <= chunk_size:
-        await message.answer(
-            f"<b>سجل الأخطاء:</b>\n\n<code>{escaped}</code>",
-            reply_markup=errors_view_keyboard(),
-        )
-    else:
-        chunks = [escaped[i:i + chunk_size] for i in range(0, len(escaped), chunk_size)]
-        for idx, ch in enumerate(chunks):
-            is_last = idx == len(chunks) - 1
-            header = f"<b>سجل الأخطاء ({idx + 1}/{len(chunks)}):</b>\n\n" if idx == 0 else ""
-            await message.answer(
-                f"{header}<code>{ch}</code>",
-                reply_markup=errors_view_keyboard() if is_last else None,
-            )
+    await _send_formatted_error_log(message, errors, title="سجل الأخطاء")
 
 
 @router.message(PermissionFilter("can_view_logs"), F.text == "سجل AI")

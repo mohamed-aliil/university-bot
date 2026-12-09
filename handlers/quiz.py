@@ -1507,7 +1507,10 @@ async def _send_next_poll(bot: Bot, user_id: int) -> None:
                     )
                 except Exception as poll_exc:
                     # Retry without explanation/open_period if Telegram rejected entity/length
-                    logger.warning("send_poll retry without explanation on q %d: %s", idx + 1, poll_exc)
+                    logger.error(
+                        "send_poll retry without explanation on q %d (quiz=%s, user=%s): %s",
+                        idx + 1, sess.get("quiz_id"), user_id, poll_exc,
+                    )
                     sent = await bot.send_poll(
                         chat_id=sess["chat_id"],
                         question=format_poll_question(q["q"], idx + 1, total, None),
