@@ -607,7 +607,7 @@ async def reorder_items_fast_save(message: Message, state: FSMContext) -> None:
 
     ordered_ids = [items[x - 1].id for x in nums]
     await reorder_content_items(folder_id, ordered_ids)
-    await save_admin_action(message.from_user.id, message.from_user.full_name or "", "reorder_content", f"ترتيب شيتات مجلد #{folder_id}")
+    _spawn(save_admin_action(message.from_user.id, message.from_user.full_name or "", "reorder_content", f"ترتيب شيتات مجلد #{folder_id}"))
     await message.answer("تم حفظ الترتيب الجديد بنجاح.")
     await state.set_state(MState.browsing)
     await render_admin(message, folder_id)
@@ -671,7 +671,7 @@ async def reorder_folders_fast_save(message: Message, state: FSMContext) -> None
     ordered_ids = [folders[x - 1].id for x in nums]
     await reorder_folders(parent_id, ordered_ids)
     scope_lbl = f"مجلد #{parent_id}" if parent_id else "المجلدات الرئيسية"
-    await save_admin_action(message.from_user.id, message.from_user.full_name or "", "reorder_folders", f"ترتيب {scope_lbl}")
+    _spawn(save_admin_action(message.from_user.id, message.from_user.full_name or "", "reorder_folders", f"ترتيب {scope_lbl}"))
     await message.answer("تم حفظ ترتيب المجلدات الجديد بنجاح.")
     await state.set_state(MState.browsing)
     await render_admin(message, parent_id)
@@ -1230,12 +1230,12 @@ async def edit_reorder_links_save(message: Message, state: FSMContext) -> None:
 
     ordered_ids = [links[x - 1].id for x in nums]
     await reorder_content_links(item_id, ordered_ids)
-    await save_admin_action(
+    _spawn(save_admin_action(
         message.from_user.id,
         message.from_user.full_name or "",
         "reorder_links",
         f"ترتيب روابط محتوى #{item_id}",
-    )
+    ))
     new_links = await get_content_links(item_id)
     t = "تم حفظ الترتيب الجديد للروابط بنجاح:\n\n" + "\n".join(
         f"{idx}. {lnk.link}" for idx, lnk in enumerate(new_links, 1)

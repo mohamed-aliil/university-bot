@@ -13,9 +13,10 @@ from services.gemini import LAST_AI_MS, close_http_session
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import ErrorEvent, Update, CallbackQuery
 from aiogram.filters import CommandStart
@@ -424,6 +425,10 @@ class SafeHTMLRequestMiddleware(BaseRequestMiddleware):
     async def __call__(self, make_request, bot: Bot, method):
         try:
             return await make_request(bot, method)
+        except TelegramNetworkError as net_exc:
+            logger.warning("Transient TelegramNetworkError on %s (%s) — retrying once", type(method).__name__, net_exc)
+            await asyncio.sleep(0.4)
+            return await make_request(bot, method)
         except TelegramBadRequest as exc:
             if "can't parse entities" not in str(exc).lower():
                 raise
@@ -482,6 +487,7 @@ async def main() -> None:
 
     bot = Bot(
         token=settings.BOT_TOKEN,
+        session=AiohttpSession(timeout=15),
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     bot.session.middleware(SafeHTMLRequestMiddleware())
