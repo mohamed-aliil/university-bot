@@ -66,6 +66,18 @@ def is_warehouse_running() -> bool:
     return _WAREHOUSE_RUNNING
 
 
+async def is_warehouse_chat(chat_id: int | str) -> bool:
+    """Return True if `chat_id` matches the configured private warehouse supergroup."""
+    cfg = await get_warehouse_config()
+    wh = cfg.get("chat_id")
+    if wh is None:
+        return False
+    try:
+        return int(chat_id) == int(wh)
+    except (TypeError, ValueError):
+        return str(chat_id).strip() == str(wh)
+
+
 async def get_warehouse_config() -> dict[str, Any]:
     global _WH_CONFIG_CACHE
     if _WH_CONFIG_CACHE is not None:

@@ -1678,7 +1678,10 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
                                 )
                                 ok = True
                             except Exception:
-                                # Polls/Quizzes cannot be copied via copy_message; forward_message works for everything
+                                from services.warehouse import is_warehouse_chat
+                                if await is_warehouse_chat(fid):
+                                    raise
+                                # Polls/Quizzes cannot be copied via copy_message; forward_message works for non-warehouse chats
                                 await message.bot.forward_message(
                                     chat_id=message.chat.id,
                                     from_chat_id=fid,
@@ -1704,6 +1707,9 @@ async def _ai_user_question(message: Message, state: FSMContext) -> None:
                                     )
                                     ok = True
                                 except Exception:
+                                    from services.warehouse import is_warehouse_chat
+                                    if await is_warehouse_chat(fid2):
+                                        raise
                                     await message.bot.forward_message(
                                         chat_id=message.chat.id,
                                         from_chat_id=fid2,

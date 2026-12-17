@@ -648,11 +648,25 @@ def _resolve_chat_id(ch: str) -> int | str:
 
 
 async def _copy_or_forward(bot, user_id: int, fid: int | str, mid: int) -> tuple[bool, bool]:
-    """Return (sent_ok, deleted_in_channel)."""
+    """Return (sent_ok, deleted_in_channel).
+    Always uses copy_message first (hides source channel/group completely).
+    Never falls back to forward_message for the private warehouse group so its name stays 100% hidden."""
     try:
         await bot.copy_message(chat_id=user_id, from_chat_id=fid, message_id=int(mid))
         return True, False
     except Exception as copy_exc:
+        from services.warehouse import is_warehouse_chat
+        if await is_warehouse_chat(fid):
+            err_s = str(copy_exc).lower()
+            is_deleted = any(
+                k in err_s
+                for k in ("message to copy not found", "message_id_invalid", "message not found")
+            )
+            logger.warning(
+                "Warehouse copy_message failed (hidden group, msg_id=%s) for user %s: %s",
+                mid, user_id, copy_exc,
+            )
+            return False, is_deleted
         try:
             await bot.forward_message(chat_id=user_id, from_chat_id=fid, message_id=int(mid))
             return True, False
