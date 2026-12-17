@@ -1001,6 +1001,10 @@ async def back_to_main(message: Message, state: FSMContext) -> None:
         await state.set_state(MState.browsing)
         await render_admin(message, fid)
         return
+    if cur == "MState:warehouse_target":
+        await state.clear()
+        await message.answer("تم إلغاء الترحيل.", reply_markup=await admin_main_keyboard(message.from_user.id))
+        return
     if cur and cur.startswith("MState"):
         from handlers.materials import handle_back
         await handle_back(message, state)

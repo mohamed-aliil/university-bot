@@ -1,0 +1,359 @@
+import asyncio
+import html as html_mod
+import logging
+import re
+from collections import OrderedDict
+from typing import Any
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramRetryAfter
+
+from database.crud import get_all_materials, update_content_link_target
+
+logger = logging.getLogger(__name__)
+
+_LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(\d+)")
+
+# Subfolder names that represent exam/content subdivisions INSIDE a subject topic
+_SUBSECTION_KEYWORDS = (
+    "نصفي",
+    "النصفي",
+    "ميد",
+    "نهائي",
+    "النهائي",
+    "فاينل",
+    "فاينال",
+    "عملي",
+    "العملي",
+    "نظري",
+    "النظري",
+    "معمل",
+    "المعمل",
+    "شيتات",
+    "الشيتات",
+    "ملخصات",
+    "الملخصات",
+    "امتحانات",
+    "الامتحانات",
+    "اسئلة",
+    "أسئلة",
+    "الأسئلة",
+    "تمارين",
+    "التمارين",
+    "محاضرات",
+    "المحاضرات",
+    "مراجع",
+    "كتب",
+    "الكتب",
+    "سلايدات",
+    "كويزات",
+    "مراجعة",
+)
+
+_WAREHOUSE_RUNNING: bool = False
+
+
+def is_warehouse_running() -> bool:
+    return _WAREHOUSE_RUNNING
+
+
+def _is_subsection_name(name: str) -> bool:
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    return any(kw in n for kw in _SUBSECTION_KEYWORDS)
+
+
+def _resolve_src_chat_id(ch: str) -> int | str:
+    ch = (ch or "").strip()
+    if ch.startswith("chat:") and ch[5:].lstrip("-").isdigit():
+        return int(ch[5:])
+    if ch.startswith("-100") and ch[4:].isdigit():
+        return int(ch)
+    if ch.startswith("-") and ch[1:].isdigit():
+        return int(ch)
+    if ch.isdigit():
+        return int(f"-100{ch}")
+    return ch if ch.startswith("@") else f"@{ch}"
+
+
+def _extract_src_target(link) -> tuple[int | str | None, int | None]:
+    if link.channel_username and link.channel_message_id:
+        return _resolve_src_chat_id(link.channel_username), int(link.channel_message_id)
+    m = _LINK_RE.search(link.link or "")
+    if m:
+        return _resolve_src_chat_id(m.group(1)), int(m.group(2))
+    return None, None
+
+
+def _build_export_plan(mats: dict) -> OrderedDict[str, list[dict[str, Any]]]:
+    """Group all ContentItems by Subject Topic name while preserving exact folder & item order.
+
+    If a folder path is e.g. ['الفصل الثالث', 'هندسة برمجيات', 'النصفي'],
+    the Topic is 'هندسة برمجيات' and the subsection banner is 'النصفي'.
+    """
+    folders_by_id = {f.id: f for f in mats["folders"]}
+    links_by_item: dict[int, list] = {}
+    for lnk in mats["links"]:
+        links_by_item.setdefault(lnk.content_item_id, []).append(lnk)
+    for item_id, lst in links_by_item.items():
+        lst.sort(key=lambda l: (getattr(l, "order_index", 0) or 0, l.id))
+
+    def _folder_chain(fid: int | None) -> list:
+        chain = []
+        cur = fid
+        depth = 0
+        while cur is not None and depth < 12:
+            fo = folders_by_id.get(cur)
+            if not fo:
+                break
+            chain.append(fo)
+            cur = fo.parent_id
+            depth += 1
+        chain.reverse()
+        return chain
+
+    # Sort items by folder hierarchy then custom item order_index & id
+    def _item_sort_key(it):
+        chain = _folder_chain(it.folder_id)
+        f_key = tuple(f.id for f in chain)
+        return (f_key, getattr(it, "order_index", 0) or 0, it.id)
+
+    sorted_items = sorted(mats["items"], key=_item_sort_key)
+
+    topics: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for it in sorted_items:
+        item_links = links_by_item.get(it.id, [])
+        if not item_links:
+            continue
+        chain = _folder_chain(it.folder_id)
+        names = [f.name.strip() for f in chain if f.name and f.name.strip()]
+        if not names:
+            topic_name = "مواد عامة"
+            subsection_parts: list[str] = []
+        else:
+            # Walk backwards from leaf folder to find the subject folder above any subsection (النصفي / النهائي / ...)
+            sub_idx = len(names)
+            while sub_idx > 1 and _is_subsection_name(names[sub_idx - 1]):
+                sub_idx -= 1
+            topic_name = names[sub_idx - 1]
+            subsection_parts = names[sub_idx:]
+
+        # Telegram Forum Topic names must be 1..128 chars
+        topic_name = topic_name[:120]
+        topics.setdefault(topic_name, []).append({
+            "item": it,
+            "full_path": " / ".join(names),
+            "subsection": " — ".join(subsection_parts),
+            "title": (it.title or "محتوى").strip(),
+            "links": item_links,
+        })
+
+    return topics
+
+
+async def _call_with_flood_retry(coro_factory):
+    for attempt in range(5):
+        try:
+            return await coro_factory()
+        except TelegramRetryAfter as exc:
+            wait = float(exc.retry_after) + 1.0
+            logger.warning("Warehouse export FloodWait: sleeping %.1fs", wait)
+            await asyncio.sleep(wait)
+    return await coro_factory()
+
+
+async def export_materials_to_warehouse(
+    bot: Bot,
+    warehouse_chat_id: int,
+    status_chat_id: int,
+    status_msg_id: int,
+    update_db_links: bool = True,
+) -> None:
+    """Create one Forum Topic per subject in `warehouse_chat_id`, post clear Midterm/Final
+    section banners, copy all files in exact order, and safely migrate DB links on verified copy."""
+    global _WAREHOUSE_RUNNING
+    _WAREHOUSE_RUNNING = True
+    try:
+        mats = await get_all_materials()
+        plan = _build_export_plan(mats)
+        if not plan:
+            await bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_msg_id,
+                text="❌ لا توجد شيتات أو روابط في شجرة المواد لترحيلها.",
+            )
+            return
+
+        wh_str = str(warehouse_chat_id)
+        short_cid = wh_str[4:] if wh_str.startswith("-100") else wh_str.lstrip("-")
+
+        total_topics = len(plan)
+        total_links = sum(len(entry["links"]) for entries in plan.values() for entry in entries)
+
+        topics_created = 0
+        links_copied = 0
+        links_updated = 0
+        links_skipped = 0
+        links_failed = 0
+
+        for t_idx, (topic_name, entries) in enumerate(plan.items(), 1):
+            # Skip creating a topic if ALL links inside this subject already point to this warehouse
+            pending_any = any(
+                str(lnk.channel_username or "") != wh_str
+                for entry in entries
+                for lnk in entry["links"]
+            )
+            if not pending_any:
+                links_skipped += sum(len(entry["links"]) for entry in entries)
+                continue
+
+            topic = await _call_with_flood_retry(
+                lambda tn=topic_name: bot.create_forum_topic(chat_id=warehouse_chat_id, name=tn)
+            )
+            thread_id = topic.message_thread_id
+            topics_created += 1
+            await asyncio.sleep(0.6)
+
+            last_subsection = None
+            for entry in entries:
+                entry_links = entry["links"]
+                if all(str(l.channel_username or "") == wh_str for l in entry_links):
+                    links_skipped += len(entry_links)
+                    continue
+
+                subsection = entry["subsection"]
+                title = entry["title"]
+
+                # Post a clear section divider banner (especially separating النصفي vs النهائي!)
+                if subsection and subsection != last_subsection:
+                    sec_banner = (
+                        f"══════════════════\n"
+                        f"📌 <b>{html_mod.escape(topic_name)} — {html_mod.escape(subsection)}</b>\n"
+                        f"══════════════════"
+                    )
+                    await _call_with_flood_retry(
+                        lambda b=sec_banner, tid=thread_id: bot.send_message(
+                            chat_id=warehouse_chat_id,
+                            message_thread_id=tid,
+                            text=b,
+                        )
+                    )
+                    last_subsection = subsection
+                    await asyncio.sleep(0.45)
+
+                item_header = (
+                    f"📂 <b>{html_mod.escape(topic_name)}</b>"
+                    + (f" | {html_mod.escape(subsection)}" if subsection else "")
+                    + f"\n📄 <b>{html_mod.escape(title)}</b> ({len(entry_links)} ملف)"
+                )
+                await _call_with_flood_retry(
+                    lambda h=item_header, tid=thread_id: bot.send_message(
+                        chat_id=warehouse_chat_id,
+                        message_thread_id=tid,
+                        text=h,
+                    )
+                )
+                await asyncio.sleep(0.45)
+
+                for lnk in entry_links:
+                    if str(lnk.channel_username or "") == wh_str:
+                        links_skipped += 1
+                        continue
+                    src_chat, src_mid = _extract_src_target(lnk)
+                    if src_chat is None or src_mid is None:
+                        links_failed += 1
+                        continue
+
+                    new_mid: int | None = None
+                    try:
+                        copied = await _call_with_flood_retry(
+                            lambda sc=src_chat, sm=src_mid, tid=thread_id: bot.copy_message(
+                                chat_id=warehouse_chat_id,
+                                message_thread_id=tid,
+                                from_chat_id=sc,
+                                message_id=sm,
+                            )
+                        )
+                        new_mid = getattr(copied, "message_id", None)
+                    except Exception:
+                        try:
+                            fwd = await _call_with_flood_retry(
+                                lambda sc=src_chat, sm=src_mid, tid=thread_id: bot.forward_message(
+                                    chat_id=warehouse_chat_id,
+                                    message_thread_id=tid,
+                                    from_chat_id=sc,
+                                    message_id=sm,
+                                )
+                            )
+                            new_mid = getattr(fwd, "message_id", None)
+                        except Exception as exc:
+                            logger.warning(
+                                "Warehouse copy failed for link %s (%s/%s): %s",
+                                lnk.id, src_chat, src_mid, exc,
+                            )
+                            links_failed += 1
+                            await asyncio.sleep(0.4)
+                            continue
+
+                    if new_mid:
+                        links_copied += 1
+                        if update_db_links:
+                            new_url = f"https://t.me/c/{short_cid}/{new_mid}"
+                            ok_upd = await update_content_link_target(lnk.id, new_url, wh_str, int(new_mid))
+                            if ok_upd:
+                                links_updated += 1
+                    else:
+                        links_failed += 1
+
+                    # Gentle pacing to stay well inside Telegram group rate limits (20 msg/min in groups!)
+                    await asyncio.sleep(3.1)
+
+            # Update progress message after each subject topic
+            if t_idx % 2 == 0 or t_idx == total_topics:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=status_chat_id,
+                        message_id=status_msg_id,
+                        text=(
+                            f"⏳ جاري ترحيل الشيتات إلى المستودع... ({t_idx}/{total_topics} مادة)\n\n"
+                            f"• المواضيع (Topics) المنشأة: {topics_created}\n"
+                            f"• الشيتات المنسوخة: {links_copied} / {total_links}\n"
+                            f"• الروابط المحدّثة في البوت: {links_updated}\n"
+                            f"• تم تخطيها (موجودة مسبقاً): {links_skipped}\n"
+                            f"• تعذر نسخها (بقيت على رابطها القديم): {links_failed}"
+                        ),
+                        parse_mode=None,
+                    )
+                except Exception:
+                    pass
+
+        summary = (
+            "✅ اكتمل ترحيل الشيتات إلى المستودع بنجاح!\n\n"
+            f"• عدد المواضيع (Topics) المنشأة: {topics_created}\n"
+            f"• إجمالي الملفات المنسوخة بالترتيب: {links_copied}\n"
+            f"• الروابط التي تم تحديثها لتسحب من المجموعة الجديدة: {links_updated}\n"
+            f"• روابط تم تخطيها (موجودة مسبقاً): {links_skipped}\n"
+            f"• روابط تعذر نسخها (بقيت على مصدرها القديم بأمان): {links_failed}"
+        )
+        try:
+            await bot.edit_message_text(
+                chat_id=status_chat_id,
+                message_id=status_msg_id,
+                text=summary,
+                parse_mode=None,
+            )
+        except Exception:
+            await bot.send_message(status_chat_id, summary, parse_mode=None)
+    except Exception as exc:
+        logger.exception("Warehouse export crashed: %s", exc)
+        try:
+            await bot.send_message(
+                status_chat_id,
+                f"⚠️ توقف الترحيل بسبب خطأ:\n{str(exc)[:250]}\n\n(يمكنك إعادة تشغيل /warehouse لإكمال ما تبقى بدون تكرار).",
+                parse_mode=None,
+            )
+        except Exception:
+            pass
+    finally:
+        _WAREHOUSE_RUNNING = False

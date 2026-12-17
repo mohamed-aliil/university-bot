@@ -1407,6 +1407,32 @@ async def update_content_link(link_id: int, new_link: str) -> bool:
     return True
 
 
+async def update_content_link_target(
+    link_id: int,
+    new_link: str,
+    channel_username: str,
+    channel_message_id: int,
+) -> bool:
+    """Update a ContentLink to point to a migrated warehouse supergroup/channel message."""
+    clear_ai_context()
+    async with async_session() as session:
+        obj = await session.get(ContentLink, link_id)
+        if not obj:
+            return False
+        obj.link = new_link
+        obj.channel_username = channel_username
+        obj.channel_message_id = int(channel_message_id)
+        await session.commit()
+        await session.refresh(obj)
+    tree = _materials_tree()
+    if tree is not None:
+        tree["links"] = [obj if ln.id == link_id else ln for ln in tree["links"]]
+        _patch_materials_tree(tree)
+    invalidate_cache_key("get_content_links", obj.content_item_id)
+    invalidate_cache("get_content_links")
+    return True
+
+
 MATERIALS_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".materials_active"
 
 

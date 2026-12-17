@@ -1,6 +1,7 @@
 import logging
 import re
 import asyncio
+import html as html_mod
 from aiogram import Router, F
 from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from aiogram.fsm.context import FSMContext
@@ -16,7 +17,7 @@ from database.crud import (
     is_admin_user,
     update_folder_reply,
 )
-from filters import AdminFilter, SuperAdminFilter, PermissionFilter
+from filters import AdminFilter, OwnerFilter, SuperAdminFilter, PermissionFilter
 from filters.admin import is_in_user_mode
 from config import settings
 from keyboards.reply import main_keyboard, communication_keyboard
@@ -55,6 +56,7 @@ class MState(StatesGroup):
     rename_folder = State()
     edit_folder_reply = State()
     reorder_fast = State()
+    warehouse_target = State()
 
 
 class EditContentState(StatesGroup):
@@ -1135,6 +1137,128 @@ async def edit_reorder_links_save(message: Message, state: FSMContext) -> None:
     )
     await state.set_state(MState.edit_menu)
     await message.answer(t, reply_markup=content_edit_kb(), parse_mode=None)
+
+
+# ─── Owner-only: Export & migrate Materials tree to Forum Supergroup Warehouse ───
+
+@router.message(OwnerFilter(), F.text == "/warehouse")
+async def warehouse_export_start(message: Message, state: FSMContext) -> None:
+    from services.warehouse import is_warehouse_running
+    if is_warehouse_running():
+        await message.answer("⏳ عملية الترحيل إلى المستودع تعمل بالفعل في الخلفية حالياً، انتظر اكتمالها.")
+        return
+    await state.set_state(MState.warehouse_target)
+    await message.answer(
+        "📦 <b>ترحيل شجرة الشيتات إلى مجموعة المستودع (Topics)</b>\n\n"
+        "أرسل لي الآن رابط أي رسالة من مجموعة «شيتات نافذى» (مثل <code>https://t.me/c/5659738038/1</code>)\n"
+        "أو أرسل رقم معرف المجموعة (مثل <code>-100...</code>).\n\n"
+        "⚠️ تأكد أن البوت مشرف في المجموعة ولديه صلاحية <b>إدارة المواضيع (Manage Topics)</b>.\n"
+        "(اضغط رجوع للإلغاء)",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
+    )
+
+
+@router.message(MState.warehouse_target, OwnerFilter())
+async def warehouse_export_receive_target(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    if text in ("رجوع", "🔙 رجوع"):
+        await state.clear()
+        from handlers.admin import admin_main_keyboard
+        await message.answer("تم الإلغاء.", reply_markup=await admin_main_keyboard(message.from_user.id))
+        return
+
+    chat_id: int | None = None
+    m_c = re.search(r"t\.me/c/(\d+)", text)
+    if m_c:
+        chat_id = int(f"-100{m_c.group(1)}")
+    elif text.startswith("-100") and text[4:].isdigit():
+        chat_id = int(text)
+    elif text.lstrip("-").isdigit():
+        raw_num = text.lstrip("-")
+        chat_id = int(f"-100{raw_num}")
+    else:
+        fo = getattr(message, "forward_origin", None)
+        f_chat = getattr(fo, "chat", None) or getattr(message, "forward_from_chat", None)
+        if f_chat and getattr(f_chat, "id", None):
+            chat_id = int(f_chat.id)
+
+    if chat_id is None:
+        await message.answer("❌ لم أتمكن من استخراج معرف المجموعة. انسخ رابط أي رسالة من المجموعة وأرسله هنا (مثل https://t.me/c/...).")
+        return
+
+    try:
+        chat = await message.bot.get_chat(chat_id)
+    except Exception:
+        await message.answer("❌ لا يمكنني الوصول إلى هذه المجموعة. تأكد أن البوت مشرف فيها وأن المعرف صحيح.")
+        return
+
+    if not getattr(chat, "is_forum", False):
+        await message.answer("❌ نظام المواضيع (Topics) غير مفعّل في هذه المجموعة. فعّل Topics من إعدادات المجموعة أولاً.")
+        return
+
+    from services.warehouse import _build_export_plan
+    mats = await get_all_materials()
+    plan = _build_export_plan(mats)
+    total_topics = len(plan)
+    total_links = sum(len(entry["links"]) for entries in plan.values() for entry in entries)
+    if total_topics == 0:
+        await message.answer("❌ لا توجد شيتات لترحيلها حالياً.")
+        await state.clear()
+        return
+
+    await state.update_data(warehouse_chat_id=chat.id, warehouse_title=chat.title or str(chat.id))
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ نسخ وتحديث روابط البوت للمستودع", callback_data=f"wh_go:{chat.id}:1")],
+        [InlineKeyboardButton(text="📋 نسخ فقط (بدون تغيير الروابط الحالية)", callback_data=f"wh_go:{chat.id}:0")],
+        [InlineKeyboardButton(text="إلغاء", callback_data="wh_cancel")],
+    ])
+    est_min = max(1, round((total_links * 3.2) / 60))
+    await message.answer(
+        f"📦 <b>معاينة الترحيل إلى المستودع:</b>\n\n"
+        f"• المجموعة: <b>{html_mod.escape(chat.title or str(chat.id))}</b> (<code>{chat.id}</code>)\n"
+        f"• عدد المواضيع (المواد) التي ستُنشأ: <b>{total_topics}</b>\n"
+        f"• إجمالي الشيتات/الملفات: <b>{total_links}</b>\n"
+        f"• الوقت التقريبي بالخلفية: ~<b>{est_min} دقيقة</b> (لمراعاة حدود تليجرام بدون حظر)\n\n"
+        "سيتم فصل «النصفي» و«النهائي» بعناوين واضحة داخل موضوع كل مادة، وأي ملف يتعذر نسخه سيبقى على رابطه القديم بأمان.\n"
+        "اختر طريقة التنفيذ:",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(OwnerFilter(), F.data == "wh_cancel")
+async def warehouse_export_cancel_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.message.edit_text("✅ تم إلغاء الترحيل.")
+    await callback.answer()
+
+
+@router.callback_query(OwnerFilter(), F.data.startswith("wh_go:"))
+async def warehouse_export_go_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    from services.warehouse import is_warehouse_running, export_materials_to_warehouse
+    if is_warehouse_running():
+        await callback.answer("عملية الترحيل تعمل بالفعل!", show_alert=True)
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    wh_chat_id = int(parts[1])
+    update_links = parts[2] == "1"
+    await state.clear()
+    await callback.answer("بدأ الترحيل في الخلفية!")
+    status_msg = await callback.message.edit_text(
+        "⏳ بدأ إنشاء المواضيع وترحيل الشيتات إلى المستودع في الخلفية...\n"
+        "يمكنك استخدام البوت بشكل طبيعي وسأحدّث لك التقدم هنا تلقائياً."
+    )
+    _spawn(
+        export_materials_to_warehouse(
+            bot=callback.bot,
+            warehouse_chat_id=wh_chat_id,
+            status_chat_id=status_msg.chat.id,
+            status_msg_id=status_msg.message_id,
+            update_db_links=update_links,
+        )
+    )
 
 
 # ─── Back ───
