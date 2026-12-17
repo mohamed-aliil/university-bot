@@ -6,13 +6,15 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
+        extra="ignore",
     )
 
     BOT_TOKEN: str
     ADMIN_IDS: str = ""
     DATABASE_URL: str = "sqlite+aiosqlite:///data/database.sqlite3"
-    CHANNEL_USERNAME: str = "@Moezabj7"
-    NEWS_CHANNEL_ID: str = "-1003830457482"
+    CHANNEL_USERNAME: str = ""
+    NEWS_CHANNEL_ID: str = ""
+    WEBHOOK_SECRET: str = ""
     GEMINI_API_KEYS: str = ""
     GROQ_API_KEY: str = ""
     GROQ_API_KEYS: str = ""

@@ -6,6 +6,11 @@ import time
 from config import settings
 
 logger = logging.getLogger(__name__)
+_KEY_REDACT_RE = re.compile(r"(AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|key=[^&\s\"']+)")
+
+
+def _redact_api_err(text: str) -> str:
+    return _KEY_REDACT_RE.sub("[REDACTED_KEY]", text or "")
 
 # Shared persistent aiohttp session to reuse TCP/TLS connections across AI requests
 _HTTP_SESSION: aiohttp.ClientSession | None = None
@@ -315,8 +320,12 @@ async def _call_gemini(
 
     MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-lite"]
 
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
     for model in MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
             "contents": [{"parts": [{"text": full_prompt}]}],
             "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2},
@@ -324,7 +333,7 @@ async def _call_gemini(
         try:
             session = _get_http_session()
             async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=15)
+                url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
             ) as resp:
                 if resp.status == 429:
                     body = await resp.text()
@@ -355,8 +364,8 @@ async def _call_gemini(
             LAST_GEMINI_ERROR = f"Timeout on {model}"
             continue
         except Exception as e:
-            LAST_GEMINI_ERROR = f"{type(e).__name__}: {str(e)[:150]}"
-            logger.exception("Gemini %s failed: %s", model, e)
+            LAST_GEMINI_ERROR = _redact_api_err(f"{type(e).__name__}: {str(e)[:150]}")
+            logger.exception("Gemini %s failed: %s", model, _redact_api_err(str(e)))
             continue
     return None
 
@@ -498,8 +507,12 @@ async def _call_gemini_stream(prompt: str, system_prompt: str, api_key: str, on_
 
     MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"]
 
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
     for model in MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1/models/{model}:streamGenerateContent?alt=sse"
         payload = {
             "contents": [{"parts": [{"text": full_prompt}]}],
             "generationConfig": {"maxOutputTokens": max_tokens},
@@ -509,7 +522,7 @@ async def _call_gemini_stream(prompt: str, system_prompt: str, api_key: str, on_
             session = _get_http_session()
             if True:
                 async with session.post(
-                    url, json=payload, timeout=aiohttp.ClientTimeout(total=30)
+                    url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)
                 ) as resp:
                     if resp.status == 429:
                         return None

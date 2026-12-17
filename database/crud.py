@@ -16,29 +16,43 @@ AGREED_DIR = Path(__file__).parent.parent / "data" / "agreed_ai"
 ERRORS_FILE = Path(__file__).parent.parent / "data" / "errors.log"
 
 
+def _persist_flag_bg(key: str, value: str) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(set_bot_setting(key, value))
+    except RuntimeError:
+        pass
+
+
 def is_bot_active() -> bool:
     return BOT_ACTIVE_FILE.exists()
 
 
-def set_bot_active(active: bool) -> None:
+def set_bot_active(active: bool, persist: bool = True) -> None:
     BOT_ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if active:
         BOT_ACTIVE_FILE.touch()
         BOT_STOP_NOTIFY_FILE.unlink(missing_ok=True)
     else:
         BOT_ACTIVE_FILE.unlink(missing_ok=True)
+    if persist:
+        _persist_flag_bg("core_bot_active", "1" if active else "0")
+        if active:
+            _persist_flag_bg("core_bot_stop_notify", "0")
 
 
 def is_bot_stop_notify() -> bool:
     return BOT_STOP_NOTIFY_FILE.exists()
 
 
-def set_bot_stop_notify(notify: bool) -> None:
+def set_bot_stop_notify(notify: bool, persist: bool = True) -> None:
     BOT_STOP_NOTIFY_FILE.parent.mkdir(parents=True, exist_ok=True)
     if notify:
         BOT_STOP_NOTIFY_FILE.touch()
     else:
         BOT_STOP_NOTIFY_FILE.unlink(missing_ok=True)
+    if persist:
+        _persist_flag_bg("core_bot_stop_notify", "1" if notify else "0")
 
 
 def is_ai_active() -> bool:
@@ -50,19 +64,48 @@ def is_ai_silent() -> bool:
     return AI_SILENT_FILE.exists()
 
 
-def set_ai_active(active: bool) -> None:
+def set_ai_active(active: bool, persist: bool = True) -> None:
     AI_ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if active:
         AI_ACTIVE_FILE.unlink(missing_ok=True)
         AI_SILENT_FILE.unlink(missing_ok=True)
     else:
         AI_ACTIVE_FILE.touch()
+    if persist:
+        _persist_flag_bg("core_ai_active", "1" if active else "0")
+        if active:
+            _persist_flag_bg("core_ai_silent", "0")
 
 
-def set_ai_silent() -> None:
+def set_ai_silent(persist: bool = True) -> None:
     AI_SILENT_FILE.parent.mkdir(parents=True, exist_ok=True)
     AI_SILENT_FILE.touch()
     AI_ACTIVE_FILE.touch()
+    if persist:
+        _persist_flag_bg("core_ai_active", "0")
+        _persist_flag_bg("core_ai_silent", "1")
+
+
+async def sync_core_settings_from_db() -> None:
+    """Restore persisted bot/materials/AI state flags from BotSetting on startup (survives container restarts)."""
+    try:
+        from .models import BotSetting
+        async with async_session() as session:
+            res = await session.execute(select(BotSetting).where(BotSetting.key.like("core_%")))
+            cfg = {row.key: row.value for row in res.scalars().all()}
+    except Exception:
+        cfg = {}
+
+    set_bot_active(cfg.get("core_bot_active", "1") != "0", persist=False)
+    if cfg.get("core_bot_active") == "0":
+        set_bot_stop_notify(cfg.get("core_bot_stop_notify", "0") == "1", persist=False)
+    set_materials_active(cfg.get("core_materials_active", "1") != "0", persist=False)
+    if cfg.get("core_ai_silent") == "1":
+        set_ai_silent(persist=False)
+    elif "core_ai_active" in cfg:
+        set_ai_active(cfg["core_ai_active"] != "0", persist=False)
+    if "core_ai_hidden" in cfg:
+        set_ai_hidden(cfg["core_ai_hidden"] == "1", persist=False)
 
 
 async def has_agreed_ai(user_id: int) -> bool:
@@ -296,6 +339,15 @@ async def delete_bot_setting(key: str) -> None:
 # ─── Required channels (multiple) ───
 
 
+def _invalidate_required_channels_cache() -> None:
+    invalidate_cache("is_channel_verified")
+    try:
+        import middlewares.subscription as _sub_mw
+        _sub_mw.invalidate_channels_cache()
+    except Exception:
+        pass
+
+
 async def add_required_channel(chat_id: str, invite_link: str, custom_message: str | None = None):
     """Add a required channel. Returns the new RequiredChannel object."""
     async with async_session() as session:
@@ -303,6 +355,7 @@ async def add_required_channel(chat_id: str, invite_link: str, custom_message: s
         rc = RequiredChannel(chat_id=chat_id, invite_link=invite_link, custom_message=custom_message)
         session.add(rc)
         await session.commit()
+        _invalidate_required_channels_cache()
         return rc
 
 
@@ -319,6 +372,7 @@ async def remove_required_channel(channel_id: int) -> None:
         from .models import RequiredChannel
         await session.execute(delete(RequiredChannel).where(RequiredChannel.id == channel_id))
         await session.commit()
+    _invalidate_required_channels_cache()
 
 
 async def update_channel_message(channel_id: int, custom_message: str | None) -> None:
@@ -329,6 +383,7 @@ async def update_channel_message(channel_id: int, custom_message: str | None) ->
         if rc:
             rc.custom_message = custom_message
             await session.commit()
+            _invalidate_required_channels_cache()
 
 
 # ─── Publish channels (where the 📢 نشر button sends messages) ───
@@ -390,7 +445,7 @@ async def _is_channel_verified_cached(user_id: int) -> bool:
 
 
 async def set_channel_verified(user_id: int) -> None:
-    invalidate_cache("is_channel_verified")
+    invalidate_cache_key("is_channel_verified", user_id)
     try:
         async with async_session() as session:
             from .models import UserPreference
@@ -413,12 +468,14 @@ def is_ai_hidden() -> bool:
     return AI_BUTTON_HIDDEN_FILE.exists()
 
 
-def set_ai_hidden(hidden: bool) -> None:
+def set_ai_hidden(hidden: bool, persist: bool = True) -> None:
     AI_BUTTON_HIDDEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     if hidden:
         AI_BUTTON_HIDDEN_FILE.touch()
     else:
         AI_BUTTON_HIDDEN_FILE.unlink(missing_ok=True)
+    if persist:
+        _persist_flag_bg("core_ai_hidden", "1" if hidden else "0")
 
 async def get_user(user_id: int) -> User | None:
     return await _get_user_cached(user_id)
@@ -442,7 +499,32 @@ async def create_user(user_id: int, full_name: str, username: str | None = None)
         return user
 
 
+ALLOWED_USER_UPDATE_FIELDS = {
+    "full_name",
+    "username",
+    "is_admin",
+    "is_banned",
+    "rank",
+    "can_reply",
+    "can_ban",
+    "can_manage",
+    "can_view_logs",
+    "can_control_bot",
+}
+
+ALLOWED_TOGGLE_PERMISSIONS = {
+    "can_reply",
+    "can_ban",
+    "can_manage",
+    "can_view_logs",
+    "can_control_bot",
+}
+
+
 async def update_user(user_id: int, **kwargs) -> User | None:
+    invalid_fields = set(kwargs.keys()) - ALLOWED_USER_UPDATE_FIELDS
+    if invalid_fields:
+        raise ValueError(f"Disallowed User update fields: {sorted(invalid_fields)}")
     invalidate_cache_key("get_user", user_id)
     if any(k in kwargs for k in ("is_admin", "rank", "can_reply", "can_ban", "can_manage", "can_view_logs", "can_control_bot")):
         invalidate_cache("get_all_admins")
@@ -645,7 +727,7 @@ async def save_attachment(
 RANK_PERMISSIONS = {
     "super_admin": {"can_reply": True, "can_ban": True, "can_manage": True, "can_view_logs": True, "can_control_bot": True},
     "admin": {"can_reply": True, "can_ban": True, "can_manage": True, "can_view_logs": True, "can_control_bot": False},
-    "moderator": {"can_reply": True, "can_ban": False, "can_manage": True, "can_view_logs": False, "can_control_bot": False},
+    "moderator": {"can_reply": True, "can_ban": False, "can_manage": False, "can_view_logs": False, "can_control_bot": False},
 }
 
 
@@ -654,6 +736,10 @@ def get_rank_permissions(rank: str) -> dict:
 
 
 async def set_admin(user_id: int, is_admin: bool = True, rank: str = "moderator") -> bool:
+    if user_id in settings.admin_ids and not is_admin:
+        return False
+    if is_admin and rank not in RANK_PERMISSIONS:
+        return False
     kwargs = {"is_admin": is_admin}
     if is_admin:
         kwargs["rank"] = rank
@@ -672,7 +758,9 @@ async def set_admin(user_id: int, is_admin: bool = True, rank: str = "moderator"
 
 
 async def set_permission(user_id: int, perm: str, value: bool) -> bool:
-    user = await update_user(user_id, **{perm: value})
+    if perm not in ALLOWED_TOGGLE_PERMISSIONS or user_id in settings.admin_ids:
+        return False
+    user = await update_user(user_id, **{perm: bool(value)})
     return user is not None
 
 
@@ -918,15 +1006,24 @@ async def reset_all_data() -> dict:
         counts["users_kept"] = kept
 
         await session.commit()
-        return counts
+    clear_ai_context()
+    invalidate_cache()
+    return counts
 
 
 # ─── Materials System (recursive tree) ───
 
 
 def _materials_tree() -> dict | None:
-    """Return the cached full tree dict (or None if not currently cached)."""
-    return peek_cache("get_all_materials")
+    """Return a shallow-copied snapshot dict of the cached materials tree (or None if not cached)."""
+    cur = peek_cache("get_all_materials")
+    if cur is None:
+        return None
+    return {
+        "folders": list(cur["folders"]),
+        "items": list(cur["items"]),
+        "links": list(cur["links"]),
+    }
 
 
 def _patch_materials_tree(tree: dict) -> None:
@@ -1037,10 +1134,10 @@ async def rename_folder(folder_id: int, new_name: str) -> bool:
         await session.refresh(f)
     tree = _materials_tree()
     if tree is not None:
-        for x in tree["folders"]:
-            if x.id == folder_id:
-                x.name = new_name
+        tree["folders"] = [f if x.id == folder_id else x for x in tree["folders"]]
         _patch_materials_tree(tree)
+    invalidate_cache_key("get_folder", folder_id)
+    invalidate_cache("get_folders")
     return True
 
 
@@ -1055,10 +1152,10 @@ async def update_folder_reply(folder_id: int, reply_text: str) -> bool:
         await session.refresh(f)
     tree = _materials_tree()
     if tree is not None:
-        for x in tree["folders"]:
-            if x.id == folder_id:
-                x.reply_text = f.reply_text
+        tree["folders"] = [f if x.id == folder_id else x for x in tree["folders"]]
         _patch_materials_tree(tree)
+    invalidate_cache_key("get_folder", folder_id)
+    invalidate_cache("get_folders")
     return True
 
 
@@ -1192,9 +1289,7 @@ async def update_content_item_title(item_id: int, title: str) -> bool:
         await session.refresh(obj)
     tree = _materials_tree()
     if tree is not None:
-        for it in tree["items"]:
-            if it.id == item_id:
-                it.title = title
+        tree["items"] = [obj if it.id == item_id else it for it in tree["items"]]
         _patch_materials_tree(tree)
     return True
 
@@ -1207,11 +1302,10 @@ async def update_content_link(link_id: int, new_link: str) -> bool:
             return False
         obj.link = new_link
         await session.commit()
+        await session.refresh(obj)
     tree = _materials_tree()
     if tree is not None:
-        for ln in tree["links"]:
-            if ln.id == link_id:
-                ln.link = new_link
+        tree["links"] = [obj if ln.id == link_id else ln for ln in tree["links"]]
         _patch_materials_tree(tree)
     return True
 
@@ -1223,11 +1317,14 @@ def is_materials_active() -> bool:
     return MATERIALS_ACTIVE_FILE.exists()
 
 
-def set_materials_active(active: bool) -> None:
+def set_materials_active(active: bool, persist: bool = True) -> None:
+    MATERIALS_ACTIVE_FILE.parent.mkdir(parents=True, exist_ok=True)
     if active:
         MATERIALS_ACTIVE_FILE.touch()
     else:
         MATERIALS_ACTIVE_FILE.unlink(missing_ok=True)
+    if persist:
+        _persist_flag_bg("core_materials_active", "1" if active else "0")
 
 
 # ─── Monitored Channels ───

@@ -8,7 +8,7 @@ from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, InlineKey
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from filters import AdminFilter, SuperAdminFilter, PermissionFilter
+from filters import AdminFilter, OwnerFilter, SuperAdminFilter, PermissionFilter
 from database.crud import get_errors_db
 from database.crud import (
     ban_user, unban_user, get_user, set_admin, get_all_admins,
@@ -26,6 +26,15 @@ from config import settings
 
 logger = logging.getLogger(__name__)
 router = Router()
+
+_CRED_REDACT_RE = re.compile(
+    r"(postgresql(?:\+asyncpg)?://[^\s\"'<>]+|AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|\b\d{8,11}:[A-Za-z0-9_-]{30,}\b)"
+)
+
+
+def _safe_err_str(exc: Exception, max_len: int = 220) -> str:
+    s = _CRED_REDACT_RE.sub("[REDACTED]", str(exc or "خطأ داخلي"))
+    return s[:max_len]
 
 
 async def admin_main_keyboard(user_id: int = 0) -> ReplyKeyboardMarkup:
@@ -378,7 +387,7 @@ async def unban_user_inline_handler(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("ignore:"))
+@router.callback_query(PermissionFilter("can_reply"), F.data.startswith("ignore:"))
 async def ignore_user_handler(callback: CallbackQuery) -> None:
     _, user_id = callback.data.split(":", 1)
     user_id = int(user_id)
@@ -389,7 +398,7 @@ async def ignore_user_handler(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("mute:"))
+@router.callback_query(PermissionFilter("can_ban"), F.data.startswith("mute:"))
 async def mute_user_notifications_handler(callback: CallbackQuery) -> None:
     from database.crud import mute_user_notifications as mute_fn
     _, user_id = callback.data.split(":", 1)
@@ -402,7 +411,7 @@ async def mute_user_notifications_handler(callback: CallbackQuery) -> None:
     await callback.answer("✅ تم كتم إشعارات هذا المستخدم.", show_alert=True)
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("forward:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("forward:"))
 async def forward_to_channel_handler(callback: CallbackQuery) -> None:
     _, user_id, user_name = callback.data.split(":", 2)
     user_id = int(user_id)
@@ -435,7 +444,7 @@ async def forward_to_channel_handler(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("quick_reply:"))
+@router.callback_query(PermissionFilter("can_reply"), F.data.startswith("quick_reply:"))
 async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     reply_id = int(parts[1])
@@ -450,12 +459,18 @@ async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> Non
 
     try:
         await callback.bot.send_message(chat_id=user_id, text=ar.response)
+        data = await state.get_data()
+        rmid = data.get("reply_msg_id")
+        if rmid:
+            await mark_message_read(rmid)
+            from handlers.messages import _release_message_lock
+            await _release_message_lock(rmid)
         await save_reply_log(
             user_id=user_id,
             user_name=user_name,
             admin_id=callback.from_user.id,
             admin_name=callback.from_user.full_name or "مشرف",
-            user_message_id=0,
+            user_message_id=rmid or 0,
             user_message=None,
             user_message_type="text",
             admin_reply=ar.response,
@@ -464,7 +479,6 @@ async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> Non
         )
         await callback.message.answer(f"✅ تم إرسال الرد السريع إلى {user_name}.", parse_mode=None)
 
-        data = await state.get_data()
         after_action = data.get("after_reply_action")
         await state.clear()
         if after_action == "next_unread":
@@ -474,17 +488,19 @@ async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> Non
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("custom_reply:"))
+@router.callback_query(PermissionFilter("can_reply"), F.data.startswith("custom_reply:"))
 async def custom_reply_handler(callback: CallbackQuery, state: FSMContext) -> None:
     _, user_id, user_name = callback.data.split(":", 2)
     user_id = int(user_id)
     data = await state.get_data()
     after_action = data.get("after_reply_action")
+    rmid = data.get("reply_msg_id")
     await state.set_state(ReplyState.waiting_for_reply)
     await state.update_data(
         reply_user_id=user_id,
         reply_user_name=user_name,
         after_reply_action=after_action,
+        reply_msg_id=rmid,
     )
     await callback.message.answer(
         f"✏️ أرسل ردك الآن للمستخدم {user_name}:",
@@ -494,15 +510,21 @@ async def custom_reply_handler(callback: CallbackQuery, state: FSMContext) -> No
     await callback.answer()
 
 
-@router.callback_query(F.data == "cancel_reply")
+@router.callback_query(AdminFilter(), F.data == "cancel_reply")
 async def cancel_action(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    rmid = data.get("reply_msg_id")
+    if rmid:
+        from handlers.messages import _release_message_lock
+        await _release_message_lock(rmid)
+    _clear_broadcast_buffer(callback.from_user.id)
     await state.clear()
     kb = await admin_main_keyboard(callback.from_user.id)
     await callback.message.answer("✅ تم الإلغاء.", reply_markup=kb)
     await callback.answer()
 
 
-@router.message(ReplyState.waiting_for_reply, AdminFilter())
+@router.message(ReplyState.waiting_for_reply, PermissionFilter("can_reply"))
 async def send_reply_to_user(message: Message, state: FSMContext) -> None:
     from database.crud import get_user_messages
     data = await state.get_data()
@@ -569,9 +591,10 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
         else:
             await message.bot.send_message(chat_id=reply_user_id, text=reply_text or " ")
 
-        # Release lock
+        # Mark message read and release lock only after reply succeeds
         rmid = data.get("reply_msg_id")
         if rmid:
+            await mark_message_read(rmid)
             from handlers.messages import _release_message_lock
             await _release_message_lock(rmid)
 
@@ -626,7 +649,7 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
         await message.answer("🔧 اختر من الأزرار:", reply_markup=admin_panel_keyboard())
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("save_reply_ai:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("save_reply_ai:"))
 async def save_reply_to_ai_cb(callback: CallbackQuery) -> None:
     try:
         log_id = int(callback.data.split(":", 1)[1])
@@ -657,7 +680,11 @@ async def save_reply_to_ai_cb(callback: CallbackQuery) -> None:
 
 # ─── إدارة المشرفين مع صلاحيات ───
 
-@router.message(PermissionFilter("can_manage"), F.text == "/addadmin")
+_VALID_ADMIN_RANKS = {"super_admin", "admin", "moderator"}
+_ALLOWED_PERM_CALLBACK_ACTIONS = {"can_reply", "can_ban", "can_manage", "can_view_logs", "can_control_bot", "done"}
+
+
+@router.message(SuperAdminFilter(), F.text == "/addadmin")
 async def add_admin_start(message: Message, state: FSMContext) -> None:
     await state.set_state(AddAdminState.waiting_for_id)
     await message.answer(
@@ -701,17 +728,32 @@ async def add_admin_confirm(message: Message, state: FSMContext) -> None:
 @router.callback_query(SuperAdminFilter(), AddAdminRank.waiting_for_rank, F.data.startswith("rank:"))
 async def select_rank(callback: CallbackQuery, state: FSMContext) -> None:
     rank = callback.data.split(":", 1)[1]
+    if rank not in _VALID_ADMIN_RANKS:
+        await callback.answer("❌ رتبة غير صالحة.", show_alert=True)
+        return
+    if rank == "super_admin" and callback.from_user.id not in settings.admin_ids:
+        await callback.answer("⛔ منح رتبة سوبر أدمن محصور بالمالك الأساسي للبوت فقط.", show_alert=True)
+        return
+
     data = await state.get_data()
     target_id = data.get("target_id")
     if not target_id:
         await callback.answer("❌ انتهت الجلسة. أعد المحاولة.", show_alert=True)
         await state.clear()
         return
+    if target_id in settings.admin_ids:
+        await callback.answer("⛔ لا يمكن تعديل صلاحيات المالك الأساسي.", show_alert=True)
+        await state.clear()
+        return
+
+    existing_user = await get_user(target_id)
+    if existing_user and existing_user.rank == "super_admin" and callback.from_user.id not in settings.admin_ids:
+        await callback.answer("⛔ لا يمكن تعديل رتبة سوبر أدمن إلا من قبل المالك الأساسي.", show_alert=True)
+        await state.clear()
+        return
 
     await callback.answer()
     target_name = data.get("target_name", str(target_id))
-
-    existing_user = await get_user(target_id)
     is_edit = bool(existing_user and existing_user.is_admin)
 
     rank_names = {"super_admin": "🚀 سوبر", "admin": "👑 مشرف", "moderator": "🔰 مراقب"}
@@ -736,9 +778,7 @@ async def select_rank(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.message.answer(msg, reply_markup=await admin_main_keyboard(callback.from_user.id))
 
 
-
-
-@router.message(PermissionFilter("can_manage"), F.text == "/removeadmin")
+@router.message(SuperAdminFilter(), F.text == "/removeadmin")
 async def remove_admin_start(message: Message, state: FSMContext) -> None:
     await state.set_state(RemoveAdminState.waiting_for_id)
     await message.answer(
@@ -760,6 +800,12 @@ async def remove_admin_confirm(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
 
+    existing = await get_user(target_id)
+    if existing and existing.rank == "super_admin" and message.from_user.id not in settings.admin_ids:
+        await message.answer("⛔ لا يمكن إزالة سوبر أدمن إلا من قبل المالك الأساسي.")
+        await state.clear()
+        return
+
     success = await set_admin(target_id, False)
     if success:
         user = await get_user(target_id)
@@ -772,7 +818,7 @@ async def remove_admin_confirm(message: Message, state: FSMContext) -> None:
             target_id=target_id,
             target_name=user_name,
         )
-        await message.answer(f"✅ تمت إزالة المستخدم {user_name} من المشرفين.")
+        await message.answer(f"✅ تمت إزالة المستخدم {html_mod.escape(user_name)} من المشرفين.")
     else:
         await message.answer("❌ المستخدم غير موجود.")
     await state.clear()
@@ -781,23 +827,42 @@ async def remove_admin_confirm(message: Message, state: FSMContext) -> None:
 @router.callback_query(SuperAdminFilter(), F.data.startswith("perm:"))
 async def toggle_permission(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[1].lstrip("-").isdigit():
+        await callback.answer("❌ بيانات غير صالحة.", show_alert=True)
+        return
     target_id = int(parts[1])
     action = parts[2]
+    if action not in _ALLOWED_PERM_CALLBACK_ACTIONS:
+        await callback.answer("❌ صلاحية غير مسموحة.", show_alert=True)
+        return
+    if target_id in settings.admin_ids:
+        await callback.answer("⛔ لا يمكن تعديل صلاحيات المالك الأساسي.", show_alert=True)
+        return
+
+    user = await get_user(target_id)
+    if not user or not user.is_admin:
+        await callback.answer("❌ هذا المستخدم ليس مشرفاً.", show_alert=True)
+        return
+    if user.rank == "super_admin" and callback.from_user.id not in settings.admin_ids:
+        await callback.answer("⛔ لا يمكن تعديل صلاحيات سوبر أدمن إلا من قبل المالك الأساسي.", show_alert=True)
+        return
+    if action == "can_control_bot" and callback.from_user.id not in settings.admin_ids:
+        await callback.answer("⛔ منح صلاحية التحكم بالبوت محصور بالمالك الأساسي.", show_alert=True)
+        return
 
     if action == "done":
-        perms = await get_admin_permissions(target_id)
+        perms = await get_admin_permissions(target_id) or {}
         p = []
-        if perms["can_reply"]: p.append("💬 الرد")
-        if perms["can_ban"]: p.append("🚫 الحظر")
-        if perms["can_manage"]: p.append("⚙️ الإدارة")
+        if perms.get("can_reply"): p.append("💬 الرد")
+        if perms.get("can_ban"): p.append("🚫 الحظر")
+        if perms.get("can_manage"): p.append("⚙️ الإدارة")
         await callback.message.answer(
-            f"✅ تم حفظ صلاحيات المستخدم {target_id}:\n" + "\n".join(p),
+            f"✅ تم حفظ صلاحيات المستخدم {target_id}:\n" + ("\n".join(p) or "بدون صلاحيات"),
         )
         await callback.answer()
         return
 
-    user = await get_user(target_id)
-    current = getattr(user, action, False) if user else False
+    current = bool(getattr(user, action, False))
     new_val = not current
     await set_permission(target_id, action, new_val)
     status = "✅" if new_val else "❌"
@@ -846,7 +911,7 @@ async def list_admins(message: Message) -> None:
     await message.answer(text, parse_mode=None)
 
 
-@router.message(AdminFilter(), F.text == "/users")
+@router.message(PermissionFilter("can_ban"), F.text == "/users")
 async def list_users(message: Message) -> None:
     await show_users_list(message)
 
@@ -1212,7 +1277,7 @@ async def show_news_templates(message: Message) -> None:
 
 # ─── الأخبار ───
 
-@router.message(AdminFilter(), F.text == "الأخبار")
+@router.message(PermissionFilter("can_manage"), F.text == "الأخبار")
 async def news_button(message: Message, state: FSMContext) -> None:
     from database.crud import get_news_channel_id
     ch = await get_news_channel_id()
@@ -1223,16 +1288,16 @@ async def news_button(message: Message, state: FSMContext) -> None:
     await message.answer("📰 اختر قالب الخبر:", reply_markup=await news_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "خبر مباشر")
+@router.message(PermissionFilter("can_manage"), F.text == "خبر مباشر")
 async def quick_news_start(message: Message, state: FSMContext) -> None:
     await message.answer("✏️ أرسل محتوى الخبر مباشرة:", reply_markup=cancel_keyboard())
     await state.set_state(QuickNewsState.waiting_content)
 
 
-@router.message(QuickNewsState.waiting_content, AdminFilter())
+@router.message(QuickNewsState.waiting_content, PermissionFilter("can_manage"))
 async def quick_news_send(message: Message, state: FSMContext) -> None:
     from database.crud import save_sent_news, get_news_channel_id
-    text = message.text.strip()
+    text = (message.text or "").strip()
     if not text:
         await message.answer("❌ المحتوى لا يمكن أن يكون فارغًا.")
         return
@@ -1242,16 +1307,16 @@ async def quick_news_send(message: Message, state: FSMContext) -> None:
         await state.clear()
         return
     try:
-        sent = await message.bot.send_message(ch, f"📰 {text}")
+        sent = await message.bot.send_message(ch, f"📰 {text}", parse_mode=None)
         await save_sent_news(channel_message_id=sent.message_id, content=f"📰 {text}")
         await message.answer("✅ تم نشر الخبر في القناة.", reply_markup=await news_keyboard())
     except Exception as e:
         logging.exception("quick_news_send")
-        await message.answer(f"❌ فشل النشر: {e}")
+        await message.answer(f"❌ فشل النشر: {_safe_err_str(e, 150)}", parse_mode=None)
     await state.clear()
 
 
-@router.message(NewsState.waiting_template, AdminFilter())
+@router.message(NewsState.waiting_template, PermissionFilter("can_manage"))
 async def news_template_chosen(message: Message, state: FSMContext) -> None:
     templates = await load_templates()
     if message.text not in templates:
@@ -1265,7 +1330,7 @@ async def news_template_chosen(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(NewsState.waiting_content, AdminFilter())
+@router.message(NewsState.waiting_content, PermissionFilter("can_manage"))
 async def news_content_sent(message: Message, state: FSMContext) -> None:
     from aiogram.enums import ParseMode
     from database.crud import save_sent_news, get_news_channel_id
@@ -1745,6 +1810,10 @@ async def edit_permissions_show(message: Message, state: FSMContext) -> None:
         return
     if target_id in settings.admin_ids:
         await message.answer("❌ لا يمكن تعديل صلاحيات المشرف الأساسي.")
+        await state.clear()
+        return
+    if user.rank == "super_admin" and message.from_user.id not in settings.admin_ids:
+        await message.answer("⛔ لا يمكن تعديل صلاحيات سوبر أدمن إلا من قبل المالك الأساسي.")
         await state.clear()
         return
     await state.set_state(AddAdminRank.waiting_for_rank)
@@ -2504,17 +2573,25 @@ async def review_mute(message: Message, state: FSMContext) -> None:
     await show_next_unread(message, state)
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("review_reply:"))
+@router.callback_query(PermissionFilter("can_reply"), F.data.startswith("review_reply:"))
 async def review_reply_cb(callback: CallbackQuery, state: FSMContext) -> None:
-    from database.crud import get_admin_notifications, delete_admin_notifications, get_user
+    from database.crud import get_admin_notifications, get_message_by_id, get_user
     from handlers.messages import _locked_messages
     parts = callback.data.split(":")
+    if len(parts) < 2 or not parts[1].isdigit():
+        await callback.answer("❌ بيانات الرسالة غير صالحة.", show_alert=True)
+        return
     msg_id = int(parts[1])
-    user_id = int(parts[2])
+    db_msg = await get_message_by_id(msg_id)
+    if not db_msg:
+        await callback.answer("❌ الرسالة غير موجودة.", show_alert=True)
+        return
+    user_id = db_msg.user_id
     user_info = await get_user(user_id)
     user_name = user_info.full_name if user_info else "غير معروف"
 
-    if msg_id in _locked_messages:
+    existing_locker = _locked_messages.get(msg_id)
+    if existing_locker and existing_locker != callback.from_user.id:
         await callback.answer("🔒 مشرف آخر يرد على هذه الرسالة حالياً.", show_alert=True)
         return
 
@@ -2528,10 +2605,9 @@ async def review_reply_cb(callback: CallbackQuery, state: FSMContext) -> None:
             except Exception:
                 pass
 
-    await mark_message_read(msg_id)
-    await state.update_data(reply_msg_id=msg_id)
     await state.set_state(ReplyState.waiting_for_reply)
     await state.update_data(
+        reply_msg_id=msg_id,
         reply_user_id=user_id,
         reply_user_name=user_name,
         after_reply_action="next_unread",
@@ -2607,7 +2683,7 @@ async def _publish_msg_to_channel(bot, channel_id, msg) -> None:
         await bot.send_message(chat_id=channel_id, text=channel_text)
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("review_publish:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("review_publish:"))
 async def review_publish_cb(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     msg_id = int(parts[1])
@@ -2629,7 +2705,7 @@ async def review_publish_cb(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("❌ فشل النشر. تأكد من أن البوت مشرف في القناة.", show_alert=True)
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("pubpick:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("pubpick:"))
 async def pubpick_cb(callback: CallbackQuery, state: FSMContext) -> None:
     _, kind, ident, pc_id = callback.data.split(":", 3)
     from database.crud import get_publish_channel_by_id, get_message_by_id, get_user_messages
@@ -2668,26 +2744,37 @@ async def pubpick_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("review_delete:"))
+@router.callback_query(PermissionFilter("can_reply"), F.data.startswith("review_delete:"))
 async def review_delete_cb(callback: CallbackQuery, state: FSMContext) -> None:
     parts = callback.data.split(":")
     msg_id = int(parts[1])
+    from handlers.messages import _release_message_lock
+    await _release_message_lock(msg_id)
     await mark_message_read(msg_id)
-    await callback.message.delete()
-    data = await state.get_data()
-    current_idx = data.get("queue_index", 0)
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
     await callback.answer("✅ تم حذف الرسالة.", show_alert=True)
     await show_next_unread(callback.message, state)
 
 
-@router.message(SuperAdminFilter(), F.text == "/backup")
+_MAX_RESTORE_ZIP_BYTES = 25 * 1024 * 1024          # 25 MB compressed archive max
+_MAX_RESTORE_UNCOMPRESSED_BYTES = 80 * 1024 * 1024 # 80 MB total extracted JSON max
+
+
+@router.message(OwnerFilter(), F.text == "/backup")
 async def backup_db_command(message: Message) -> None:
     import json as _json
     import os as _os
+    import shutil as _shutil
     import tempfile as _tmp
     import zipfile as _zip
     import datetime as _dt
     from aiogram.types import FSInputFile
+    from sqlalchemy import text as _text, select as _select
+    from database.database import engine as shared_engine, Base as _Base
+    import database.models as _models  # noqa: F401
 
     if not settings.DATABASE_URL.startswith("postgresql"):
         await message.answer("❌ هذا الأمر يعمل مع قاعدة بيانات Postgres فقط.")
@@ -2705,32 +2792,32 @@ async def backup_db_command(message: Message) -> None:
             return {"$bin": __import__("base64").b64encode(bytes(v)).decode()}
         return str(v)
 
+    tmp_dir = _tmp.mkdtemp(prefix="botkey_backup_")
     try:
-        from sqlalchemy import text as _text
-        from sqlalchemy.ext.asyncio import create_async_engine
-        url = settings.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
-        engine = create_async_engine(url)
-        tmp_dir = _tmp.mkdtemp(prefix="botkey_backup_")
-        async with engine.begin() as conn:
-            tables = (await conn.execute(_text(
+        _os.chmod(tmp_dir, 0o700)
+        valid_tables = _Base.metadata.tables
+        exported_tables: list[str] = []
+
+        async with shared_engine.begin() as conn:
+            db_tables = set((await conn.execute(_text(
                 "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename"
-            ))).scalars().all()
-            for t in tables:
-                cols = [r[0] for r in (await conn.execute(_text(
-                    "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=:t ORDER BY ordinal_position"
-                ), {"t": t})).all()]
-                rows = (await conn.execute(_text(f'SELECT * FROM "{t}"'))).all()
+            ))).scalars().all())
+            for tname, tbl_obj in valid_tables.items():
+                if tname not in db_tables:
+                    continue
+                cols = [c.name for c in tbl_obj.columns]
+                rows = (await conn.execute(_select(tbl_obj))).all()
                 payload = {"columns": cols, "rows": [[_conv(c) for c in r] for r in rows]}
-                with open(_os.path.join(tmp_dir, f"{t}.json"), "w", encoding="utf-8") as f:
+                with open(_os.path.join(tmp_dir, f"{tname}.json"), "w", encoding="utf-8") as f:
                     _json.dump(payload, f, ensure_ascii=False)
-        await engine.dispose()
+                exported_tables.append(tname)
 
         stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M")
-        zip_path = _os.path.join(_tmp.gettempdir(), f"botkey_backup_{stamp}.zip")
+        zip_path = _os.path.join(tmp_dir, f"botkey_backup_{stamp}.zip")
         with _zip.ZipFile(zip_path, "w", _zip.ZIP_DEFLATED) as zf:
-            for name in _os.listdir(tmp_dir):
-                zf.write(_os.path.join(tmp_dir, name), arcname=name)
-            zf.writestr("INFO.txt", f"نسخة احتياطية لنافذة بوت\nالتاريخ: {stamp}\nالجداول: {', '.join(tables)}\n")
+            for tname in exported_tables:
+                zf.write(_os.path.join(tmp_dir, f"{tname}.json"), arcname=f"{tname}.json")
+            zf.writestr("INFO.txt", f"نسخة احتياطية لنافذة بوت\nالتاريخ: {stamp}\nالجداول: {', '.join(exported_tables)}\n")
         try:
             await status.delete()
         except Exception:
@@ -2740,15 +2827,17 @@ async def backup_db_command(message: Message) -> None:
             caption="📦 نسخة احتياطية كاملة من قاعدة البيانات.\nاحتفظ بها في مكان آمن.",
         )
     except Exception as e:
-        import traceback as _tb
-        logger.error("backup failed: %s", e)
+        logger.error("backup failed: %s", _safe_err_str(e, 400))
+        safe_msg = html_mod.escape(_safe_err_str(e, 300))
         try:
-            await status.edit_text(f"❌ فشل عمل النسخة الاحتياطية:\n<code>{html_mod.escape(str(e)[:500])}</code>")
+            await status.edit_text(f"❌ فشل عمل النسخة الاحتياطية:\n<code>{safe_msg}</code>")
         except Exception:
-            await message.answer(f"❌ فشل عمل النسخة الاحتياطية: {str(e)[:200]}")
+            await message.answer(f"❌ فشل عمل النسخة الاحتياطية: {_safe_err_str(e, 180)}", parse_mode=None)
+    finally:
+        _shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-@router.message(SuperAdminFilter(), F.text == "/restore")
+@router.message(OwnerFilter(), F.text == "/restore")
 async def restore_start_command(message: Message, state: FSMContext) -> None:
     if not settings.DATABASE_URL.startswith("postgresql"):
         await message.answer("❌ هذا الأمر يعمل مع قاعدة بيانات Postgres فقط.")
@@ -2756,11 +2845,12 @@ async def restore_start_command(message: Message, state: FSMContext) -> None:
     await state.set_state(RestoreState.waiting_zip)
     await message.answer(
         "📦 أرسل ملف النسخة الاحتياطية (zip) الذي حصلت عليه من /backup.\n"
-        "⚠️ انتبه: سيتم إدخال البيانات في قاعدة البيانات الحالية (يفضل قاعدة فارغة)."
+        "⚠️ انتبه: سيتم استبدال البيانات الحالية ببيانات النسخة الاحتياطية.",
+        reply_markup=cancel_keyboard(),
     )
 
 
-@router.message(RestoreState.waiting_zip, SuperAdminFilter(), F.document)
+@router.message(RestoreState.waiting_zip, OwnerFilter(), F.document)
 async def restore_apply_document(message: Message, state: FSMContext) -> None:
     import json as _json
     import zipfile as _zip
@@ -2768,46 +2858,91 @@ async def restore_apply_document(message: Message, state: FSMContext) -> None:
     import base64 as _b64
     import datetime as _dt
     from sqlalchemy import text as _text
-    from database.database import engine
+    from sqlalchemy.dialects.postgresql import insert as _pg_insert
+    from database.database import engine, Base as _Base
+    import database.models as _models  # noqa: F401
+    from services.ttl_cache import invalidate_cache
+    from services.ai_context import clear_ai_context
+    from database.crud import sync_core_settings_from_db
+    from database.quiz_crud import sync_quiz_settings_from_db
 
     doc = message.document
     if not (doc.file_name or "").lower().endswith(".zip"):
         await message.answer("❌ أرسل ملف .zip فقط.")
         return
+    if doc.file_size and doc.file_size > _MAX_RESTORE_ZIP_BYTES:
+        await message.answer("❌ حجم ملف النسخة الاحتياطية كبير جداً (الحد الأقصى 25MB).")
+        return
 
-    status = await message.answer("⏳ جاري استرجاع البيانات...")
+    status = await message.answer("⏳ جاري التحقق واسترجاع البيانات...")
     try:
         buf = await message.bot.download(doc)
-        raw = buf.read()
+        raw = buf.read(_MAX_RESTORE_ZIP_BYTES + 1)
+        if len(raw) > _MAX_RESTORE_ZIP_BYTES:
+            await status.edit_text("❌ حجم ملف النسخة الاحتياطية يتجاوز الحد المسموح.")
+            await state.clear()
+            return
+
         zf = _zip.ZipFile(_io.BytesIO(raw))
-        names = [n for n in zf.namelist() if n.endswith(".json") and n != "manifest.json"]
-        if not names:
-            await message.answer("❌ الملف لا يحتوي على جداول.")
+        total_uncompressed = 0
+        for info in zf.infolist():
+            if info.file_size < 0 or info.file_size > _MAX_RESTORE_UNCOMPRESSED_BYTES:
+                await status.edit_text("❌ حجم أحد الملفات داخل الأرشيف يتجاوز الحد الآمن.")
+                await state.clear()
+                return
+            total_uncompressed += info.file_size
+            if total_uncompressed > _MAX_RESTORE_UNCOMPRESSED_BYTES:
+                await status.edit_text("❌ الحجم الإجمالي للبيانات داخل الأرشيف يتجاوز الحد الآمن.")
+                await state.clear()
+                return
+
+        valid_tables = _Base.metadata.tables
+        candidate_tables: list[str] = []
+        for n in zf.namelist():
+            if not n.endswith(".json") or n == "manifest.json" or "/" in n or "\\" in n:
+                continue
+            tname = n[:-5]
+            if tname in valid_tables:
+                candidate_tables.append(tname)
+
+        if not candidate_tables:
+            await status.edit_text("❌ الملف لا يحتوي على جداول صالحة ومعتمدة.")
+            await state.clear()
             return
 
         async with engine.begin() as conn:
-            from database.database import Base as _Base
-            import database.models as _models  # noqa: F401
             _order = {t.name: i for i, t in enumerate(_Base.metadata.sorted_tables)}
-            names.sort(key=lambda n: _order.get(n[:-5], len(_order)))
-            for tname in reversed([n[:-5] for n in names]):
-                try:
-                    await conn.execute(_text(f"TRUNCATE TABLE \"{tname}\" CASCADE"))
-                except Exception:
-                    pass
-            for n in names:
-                table = n[:-5]
-                payload = _json.loads(zf.read(n).decode("utf-8"))
-                cols = payload["columns"]
-                rows = payload["rows"]
+            candidate_tables.sort(key=lambda t: _order.get(t, len(_order)))
+
+            # Pre-validate all JSON schemas before truncating anything
+            parsed_tables: list[tuple[str, list[str], list[list]]] = []
+            for tname in candidate_tables:
+                tbl_obj = valid_tables[tname]
+                allowed_cols = set(tbl_obj.columns.keys())
+                payload = _json.loads(zf.read(f"{tname}.json").decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError(f"تنسيق غير صالح في {tname}.json")
+                cols = payload.get("columns", [])
+                rows = payload.get("rows", [])
+                if not isinstance(cols, list) or not all(isinstance(c, str) and c in allowed_cols for c in cols):
+                    raise ValueError(f"أعمدة غير معتمدة في جدول {tname}")
+                if not isinstance(rows, list):
+                    raise ValueError(f"صفوف غير صالحة في جدول {tname}")
+                parsed_tables.append((tname, cols, rows))
+
+            for tname in reversed(candidate_tables):
+                tbl_obj = valid_tables[tname]
+                await conn.execute(_text(f'TRUNCATE TABLE "{tbl_obj.name}" CASCADE'))
+
+            for tname, cols, rows in parsed_tables:
                 if not rows:
                     continue
-                # column types for correct conversion
+                tbl_obj = valid_tables[tname]
                 types = {}
                 for r in (await conn.execute(_text(
                     "SELECT column_name, data_type FROM information_schema.columns "
                     "WHERE table_schema='public' AND table_name=:t"
-                ), {"t": table})).all():
+                ), {"t": tname})).all():
                     types[r[0]] = r[1]
 
                 def _py(v, ctype):
@@ -2830,23 +2965,12 @@ async def restore_apply_document(message: Message, state: FSMContext) -> None:
 
                 params = []
                 for row in rows:
+                    if not isinstance(row, list) or len(row) != len(cols):
+                        raise ValueError(f"عدد القيم لا يطابق عدد الأعمدة في {tname}")
                     params.append([_py(c, types.get(cols[i], "")) for i, c in enumerate(row)])
 
-                # topological order for self-referencing tables (e.g. folders.parent_id)
-                self_fk = None
-                if "parent_id" in cols or "folder_id" in cols:
-                    r2 = await conn.execute(_text(
-                        "SELECT kcu.column_name FROM information_schema.table_constraints tc "
-                        "JOIN information_schema.key_column_usage kcu "
-                        "ON tc.constraint_name = kcu.constraint_name "
-                        "JOIN information_schema.constraint_column_usage ccu "
-                        "ON tc.constraint_name = ccu.constraint_name "
-                        "WHERE tc.constraint_type='FOREIGN KEY' AND tc.table_name=:t "
-                        "AND ccu.table_name = tc.table_name"
-                    ), {"t": table})
-                    rows_fk = r2.fetchall()
-                    if rows_fk:
-                        self_fk = rows_fk[0][0]
+                # Topological order for self-referencing tables (e.g. folders.parent_id, quiz_folders.parent_id)
+                self_fk = "parent_id" if ("parent_id" in cols and "id" in cols) else None
                 if self_fk:
                     pk_idx = cols.index("id")
                     fk_idx = cols.index(self_fk)
@@ -2855,7 +2979,7 @@ async def restore_apply_document(message: Message, state: FSMContext) -> None:
                     remaining = list(params)
                     while remaining:
                         progressed = False
-                        for p in remaining:
+                        for p in list(remaining):
                             fk = p[fk_idx]
                             if fk is None or fk in done:
                                 ordered.append(p)
@@ -2867,47 +2991,73 @@ async def restore_apply_document(message: Message, state: FSMContext) -> None:
                             break
                     params = ordered
 
-                ph = ", ".join(f":p{i}" for i in range(len(cols)))
-                colstr = ", ".join(f'"{c}"' for c in cols)
-                insert = _text(f'INSERT INTO "{table}" ({colstr}) VALUES ({ph}) ON CONFLICT DO NOTHING')
-                for p in params:
-                    await conn.execute(insert, {f"p{i}": v for i, v in enumerate(p)})
+                dict_rows = [{cols[i]: p[i] for i in range(len(cols))} for p in params]
+                stmt = _pg_insert(tbl_obj).on_conflict_do_nothing()
+                for i in range(0, len(dict_rows), 500):
+                    await conn.execute(stmt, dict_rows[i:i + 500])
 
-                # reset auto-increment sequences
-                if "id" in cols:
-                    try:
-                        await conn.execute(_text(
-                            f"SELECT setval(pg_get_serial_sequence('{table}','id'), "
-                            f"COALESCE((SELECT max(id) FROM \"{table}\"), 1))"
-                        ))
-                    except Exception:
-                        pass
+                if "id" in tbl_obj.columns:
+                    await conn.execute(
+                        _text(
+                            f'SELECT setval(pg_get_serial_sequence(:tname, \'id\'), '
+                            f'COALESCE((SELECT max("id") FROM "{tbl_obj.name}"), 1))'
+                        ),
+                        {"tname": tbl_obj.name},
+                    )
+
+        clear_ai_context()
+        invalidate_cache()
+        await sync_core_settings_from_db()
+        await sync_quiz_settings_from_db()
         try:
             await status.delete()
         except Exception:
             pass
         await message.answer("✅ تم استرجاع البيانات بنجاح!", reply_markup=await admin_main_keyboard(message.from_user.id))
     except Exception as e:
-        logger.error("restore failed: %s", e)
+        logger.error("restore failed: %s", _safe_err_str(e, 400))
+        safe_msg = html_mod.escape(_safe_err_str(e, 300))
         try:
-            await status.edit_text(f"❌ فشل الاسترجاع:\n<code>{html_mod.escape(str(e)[:500])}</code>")
+            await status.edit_text(f"❌ فشل الاسترجاع:\n<code>{safe_msg}</code>")
         except Exception:
-            await message.answer(f"❌ فشل الاسترجاع: {str(e)[:200]}")
+            await message.answer(f"❌ فشل الاسترجاع: {_safe_err_str(e, 180)}", parse_mode=None)
     await state.clear()
 
 
-@router.message(SuperAdminFilter(), F.text == "/resetdata")
+@router.message(OwnerFilter(), F.text == "/resetdata")
 async def reset_data_command(message: Message) -> None:
-    from database.crud import reset_all_data
-    await message.answer("♻️ جاري حذف جميع البيانات...")
-    counts = await reset_all_data()
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="⚠️ تأكيد حذف كافة البيانات", callback_data="resetdata:confirm"),
+            InlineKeyboardButton(text="إلغاء", callback_data="resetdata:cancel"),
+        ]
+    ])
     await message.answer(
+        "⚠️ <b>تحذير خطير:</b>\n"
+        "سيؤدي هذا الإجراء إلى حذف جميع المستخدمين (عدا المالك الأساسي)، وجميع الرسائل، والمرفقات، والردود السريعة، والسجلات بشكل نهائي لا يمكن التراجع عنه.\n\n"
+        "هل أنت متأكد من المتابعة؟",
+        reply_markup=kb,
+    )
+
+
+@router.callback_query(OwnerFilter(), F.data == "resetdata:cancel")
+async def reset_data_cancel_cb(callback: CallbackQuery) -> None:
+    await callback.answer("تم الإلغاء")
+    await callback.message.edit_text("✅ تم إلغاء عملية حذف البيانات.")
+
+
+@router.callback_query(OwnerFilter(), F.data == "resetdata:confirm")
+async def reset_data_confirm_cb(callback: CallbackQuery) -> None:
+    from database.crud import reset_all_data
+    await callback.answer("جاري الحذف...")
+    await callback.message.edit_text("♻️ جاري حذف جميع البيانات...")
+    counts = await reset_all_data()
+    await callback.message.edit_text(
         "✅ تم حذف جميع البيانات بنجاح!\n\n"
         f"• الرسائل: {counts['messages']}\n"
         f"• المرفقات: {counts['attachments']}\n"
         f"• الردود السريعة: {counts['replies']}\n"
         f"• السجلات: {counts['logs']}\n"
         f"• المستخدمين المحذوفين: {counts['users_deleted']}\n"
-        f"• المشرفين الأساسيين المحتفظ بهم: {counts['users_kept']}",
-        reply_markup=await admin_main_keyboard(message.from_user.id),
+        f"• المشرفين الأساسيين المحتفظ بهم: {counts['users_kept']}"
     )

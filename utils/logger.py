@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 import traceback as tb_mod
@@ -9,6 +10,16 @@ from pathlib import Path
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
 _RECENT_ERR_SIGNATURES: dict[str, float] = {}
 _IN_DB_LOG: bool = False
+
+_SENSITIVE_LOG_RE = re.compile(
+    r"(postgresql(?:\+asyncpg)?://[^\s\"'<>]+|AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}|key=[0-9A-Za-z_-]{16,}|\b\d{8,11}:[A-Za-z0-9_-]{30,}\b)"
+)
+
+
+def redact_sensitive_text(text: str | None) -> str:
+    if not text:
+        return ""
+    return _SENSITIVE_LOG_RE.sub("[REDACTED]", text)
 
 
 def extract_project_location(tb_obj=None, stack_frames=None) -> str:
@@ -90,6 +101,8 @@ class DBErrorBridgeHandler(logging.Handler):
             return
         _RECENT_ERR_SIGNATURES[sig] = now
 
+        msg = redact_sensitive_text(msg)
+        tb_text = redact_sensitive_text(tb_text)
         detail = f"الموقع: {loc}\nالسجل: {record.name}\nالتفاصيل: {msg}"
         source = f"log:{record.name}"
 

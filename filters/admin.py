@@ -41,6 +41,14 @@ class AdminFilter(BaseFilter):
         return await is_admin_user(obj.from_user.id)
 
 
+class OwnerFilter(BaseFilter):
+    """Matches strictly primary bot owners configured in settings.ADMIN_IDS."""
+    async def __call__(self, obj: Message | CallbackQuery) -> bool:
+        if not obj.from_user or is_in_user_mode(obj.from_user.id):
+            return False
+        return obj.from_user.id in settings.admin_ids
+
+
 class SuperAdminFilter(BaseFilter):
     async def __call__(self, obj: Message | CallbackQuery) -> bool:
         if not obj.from_user or is_in_user_mode(obj.from_user.id):

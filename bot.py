@@ -1,10 +1,11 @@
 import asyncio
-import hashlib
+import hmac
 import html as html_mod
 import json
 import logging
 import os
 import re as _re
+import secrets
 import time as _time
 import traceback
 
@@ -22,16 +23,17 @@ from aiohttp import web
 
 from config import settings
 from database.database import init_db
-from database.crud import set_admin, set_permission, get_user, set_bot_active, set_materials_active, is_admin_user, get_all_required_channels, set_channel_verified, save_error_db
+from database.crud import set_admin, set_permission, get_user, set_bot_active, set_materials_active, sync_core_settings_from_db, is_admin_user, get_all_required_channels, set_channel_verified, save_error_db
 from database.quiz_crud import sync_quiz_settings_from_db
 from handlers import start, messages, admin, materials, channels, ai, quiz
 from middlewares import ThrottlingMiddleware, SubscriptionMiddleware, BotActiveMiddleware
-from utils.logger import setup_logger, extract_project_location
+from utils.logger import setup_logger, extract_project_location, redact_sensitive_text
 from keyboards.reply import main_keyboard
 
 logger = logging.getLogger(__name__)
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://university-bot-8vxq.onrender.com")
-_WEBHOOK_SECRET = hashlib.sha256(f"nafedha-wh-{settings.BOT_TOKEN}".encode()).hexdigest()[:48]
+_WEBHOOK_SECRET = settings.WEBHOOK_SECRET or os.environ.get("WEBHOOK_SECRET") or secrets.token_urlsafe(36)
+_UPDATE_SEMAPHORE = asyncio.Semaphore(64)
 
 
 def _install_loop_exception_handler() -> None:
@@ -54,10 +56,10 @@ def _install_loop_exception_handler() -> None:
         if exc is not None:
             loc = extract_project_location(tb_obj=exc.__traceback__)
             tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-            tb_str = "".join(tb_lines)[-2800:]
-            err_title = f"{type(exc).__name__}: {exc}"
+            tb_str = redact_sensitive_text("".join(tb_lines))[-2800:]
+            err_title = redact_sensitive_text(f"{type(exc).__name__}: {exc}")
         else:
-            err_title = str(msg)
+            err_title = redact_sensitive_text(str(msg))
         detail = (
             f"النوع: {err_title}\n"
             f"الموقع الدقيق: {loc}\n"
@@ -93,8 +95,7 @@ async def on_startup(app: web.Application) -> None:
         allowed_updates=allowed,
     )
     logger.info("Webhook set with allowed_updates=%s", allowed)
-    set_bot_active(True)
-    set_materials_active(True)
+    await sync_core_settings_from_db()
     await sync_quiz_settings_from_db()
     for aid in settings.admin_ids:
         user = await get_user(aid)
@@ -129,7 +130,7 @@ async def health(request: web.Request) -> web.Response:
 
 async def webhook_handler(request: web.Request) -> web.Response:
     token_hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if token_hdr != _WEBHOOK_SECRET:
+    if not token_hdr or not hmac.compare_digest(token_hdr, _WEBHOOK_SECRET):
         # Allow keep-alive / ping services to receive 200 OK so they keep Render awake,
         # while still blocking any non-Telegram request from reaching the bot dispatcher.
         return web.Response(status=200, text="OK")
@@ -293,14 +294,23 @@ async def _report_slow(bot, update, ms: float, ai_ms: float, ai_model: str) -> N
     # No admin notification for slow processing — only logged (سجل الأخطاء).
 
 
-def _get_chat_lock(update: Update) -> asyncio.Lock:
+def _get_chat_lock(update: Update) -> asyncio.Lock | None:
     chat_id: int | None = None
     if update.message:
         chat_id = update.message.chat.id
-    elif update.callback_query and update.callback_query.message:
-        chat_id = update.callback_query.message.chat.id
+    elif update.edited_message:
+        chat_id = update.edited_message.chat.id
+    elif update.callback_query:
+        if update.callback_query.message:
+            chat_id = update.callback_query.message.chat.id
+        elif update.callback_query.from_user:
+            chat_id = update.callback_query.from_user.id
     elif update.poll_answer and update.poll_answer.user:
         chat_id = update.poll_answer.user.id
+    elif update.channel_post:
+        chat_id = update.channel_post.chat.id
+    elif update.edited_channel_post:
+        chat_id = update.edited_channel_post.chat.id
     if chat_id is None:
         return None
     if len(_chat_locks) > 2000:
@@ -313,42 +323,44 @@ def _get_chat_lock(update: Update) -> asyncio.Lock:
 
 
 async def process_update(app, bot, dp, update, _t0) -> None:
-    lock = _get_chat_lock(update)
-    if lock is None:
-        try:
-            await dp.feed_update(bot, update)
-        except Exception as e:
-            logger.exception("Webhook error: %s", e, extra={"skip_db_bridge": True})
-            await _report_error(bot, dp, update, e)
-        return
-    async with lock:
-        try:
-            ai_before = LAST_AI_MS.get("ms", 0.0)
-            await dp.feed_update(bot, update)
-            ms = (_time.perf_counter() - _t0) * 1000
-            ai_after = LAST_AI_MS.get("ms", 0.0)
-            ai_ms = ai_after - ai_before
-            if ai_ms < 0 or ai_ms > ms:
-                ai_ms = ai_after
-            ai_model = LAST_AI_MS.get("model", "?")
-            logger.info("webhook update processed in %.0fms (AI: %.0fms, %s)", ms, ai_ms, ai_model)
-            if ms > _SLOW_MS:
-                await _report_slow(bot, update, ms, ai_ms, ai_model)
-        except Exception as e:
-            logger.exception("Webhook error: %s", e, extra={"skip_db_bridge": True})
-            await _report_error(bot, dp, update, e)
+    async with _UPDATE_SEMAPHORE:
+        lock = _get_chat_lock(update)
+        if lock is None:
+            try:
+                await dp.feed_update(bot, update)
+            except Exception as e:
+                logger.exception("Webhook error: %s", redact_sensitive_text(str(e)), extra={"skip_db_bridge": True})
+                await _report_error(bot, dp, update, e)
+            return
+        async with lock:
+            try:
+                ai_before = LAST_AI_MS.get("ms", 0.0)
+                await dp.feed_update(bot, update)
+                ms = (_time.perf_counter() - _t0) * 1000
+                ai_after = LAST_AI_MS.get("ms", 0.0)
+                ai_ms = ai_after - ai_before
+                if ai_ms < 0 or ai_ms > ms:
+                    ai_ms = ai_after
+                ai_model = LAST_AI_MS.get("model", "?")
+                logger.info("webhook update processed in %.0fms (AI: %.0fms, %s)", ms, ai_ms, ai_model)
+                if ms > _SLOW_MS:
+                    await _report_slow(bot, update, ms, ai_ms, ai_model)
+            except Exception as e:
+                logger.exception("Webhook error: %s", redact_sensitive_text(str(e)), extra={"skip_db_bridge": True})
+                await _report_error(bot, dp, update, e)
 
 
 async def _report_error(bot, dp, update, e: Exception) -> None:
     loc = extract_project_location(tb_obj=e.__traceback__)
     meta = _update_meta(update)
     fsm_state = await _resolve_fsm_state(dp, bot, meta.get("chat_id"), meta.get("user_id"))
-    tb_full = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+    tb_full = redact_sensitive_text("".join(traceback.format_exception(type(e), e, e.__traceback__)))
+    safe_exc = redact_sensitive_text(str(e))
     try:
         from database.crud import save_error_db
         tech = {**meta, "fsm_state": fsm_state, "exc_type": type(e).__name__, "location": loc}
         detail = (
-            f"النوع: {type(e).__name__}: {e}\n"
+            f"النوع: {type(e).__name__}: {safe_exc}\n"
             f"الموقع الدقيق: {loc}\n"
             f"حالة المستخدم (FSM): {fsm_state}\n"
             f"التحديث: {_update_summary(update)}\n"
@@ -364,7 +376,7 @@ async def _report_error(bot, dp, update, e: Exception) -> None:
         pass
     await _notify_admins(
         bot,
-        f"❌ خطأ أثناء معالجة تحديث:\n{type(e).__name__}: {e}\n"
+        f"❌ خطأ أثناء معالجة تحديث:\n{type(e).__name__}: {safe_exc[:300]}\n"
         f"الموقع: {loc}\n"
         f"الحالة: {fsm_state}\n"
         f"{_update_summary(update)}\n\n"
@@ -454,7 +466,9 @@ async def main() -> None:
     dp.callback_query.middleware(BotActiveMiddleware())
     dp.poll_answer.middleware(BotActiveMiddleware())
     dp.message.middleware(SubscriptionMiddleware())
+    dp.callback_query.middleware(SubscriptionMiddleware())
     dp.message.middleware(ThrottlingMiddleware(rate_limit=0.25))
+    dp.callback_query.middleware(ThrottlingMiddleware(rate_limit=0.25))
 
     @dp.callback_query(lambda c: c.data == "verify_subscription")
     async def verify_subscription_callback(callback: CallbackQuery) -> None:
@@ -469,7 +483,10 @@ async def main() -> None:
         for ch in channels:
             try:
                 member = await bot.get_chat_member(ch.chat_id, user.id)
-                if member.status in ("member", "creator", "administrator"):
+                if (
+                    member.status in ("member", "creator", "administrator")
+                    or (member.status == "restricted" and getattr(member, "is_member", False))
+                ):
                     continue
             except Exception:
                 pass
@@ -502,9 +519,10 @@ async def main() -> None:
         exc = event.exception
         loc = extract_project_location(tb_obj=exc.__traceback__)
         tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
-        tb_full = "".join(tb)
-        tb_short = "".join(tb[-6:])
-        logger.exception("Unhandled error [%s]: %s", loc, exc, extra={"skip_db_bridge": True})
+        tb_full = redact_sensitive_text("".join(tb))
+        tb_short = redact_sensitive_text("".join(tb[-6:]))
+        safe_exc = redact_sensitive_text(str(exc))
+        logger.exception("Unhandled error [%s]: %s", loc, safe_exc, extra={"skip_db_bridge": True})
         meta = _update_meta(event.update)
         user_id = meta.get("user_id")
         fsm_state = await _resolve_fsm_state(dp, bot, meta.get("chat_id"), user_id)
@@ -512,7 +530,7 @@ async def main() -> None:
             from database.crud import save_error_db
             tech = {**meta, "fsm_state": fsm_state, "exc_type": type(exc).__name__, "location": loc}
             detail = (
-                f"النوع: {type(exc).__name__}: {exc}\n"
+                f"النوع: {type(exc).__name__}: {safe_exc}\n"
                 f"الموقع الدقيق: {loc}\n"
                 f"حالة المستخدم (FSM): {fsm_state}\n"
                 f"التحديث: {_update_summary(event.update)}\n"
@@ -538,7 +556,7 @@ async def main() -> None:
         except Exception:
             pass
 
-    app = web.Application()
+    app = web.Application(client_max_size=2 * 1024 * 1024)
     app["bot"] = bot
     app["dp"] = dp
     app.on_startup.append(on_startup)

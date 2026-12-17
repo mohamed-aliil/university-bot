@@ -15,7 +15,7 @@ from database.crud import (
     is_admin_user,
     update_folder_reply,
 )
-from filters import AdminFilter
+from filters import AdminFilter, SuperAdminFilter, PermissionFilter
 from filters.admin import is_in_user_mode
 from config import settings
 from keyboards.reply import main_keyboard, communication_keyboard
@@ -129,13 +129,13 @@ async def render_admin(message: Message, folder_id: int = None) -> None:
         await message.answer("📚 المواد:", reply_markup=build_kb(folders, []))
 
 
-@router.message(AdminFilter(), F.text == "إعدادات المواد")
+@router.message(SuperAdminFilter(), F.text == "إعدادات المواد")
 async def materials_settings(message: Message) -> None:
     from keyboards.reply import materials_settings_keyboard
     await message.answer("📚 إعدادات المواد:", reply_markup=materials_settings_keyboard())
 
 
-@router.message(AdminFilter(), F.text.in_(["تشغيل المواد", "إيقاف المواد"]))
+@router.message(SuperAdminFilter(), F.text.in_(["تشغيل المواد", "إيقاف المواد"]))
 async def toggle_materials(message: Message) -> None:
     from database.crud import set_materials_active
     from keyboards.reply import materials_settings_keyboard
@@ -144,14 +144,14 @@ async def toggle_materials(message: Message) -> None:
     await message.answer("✅ تم تشغيل نظام المواد" if new_state else "✅ تم إيقاف نظام المواد", reply_markup=materials_settings_keyboard())
 
 
-@router.message(AdminFilter(), F.text == "نَافِذَةُ المَوَادَ")
+@router.message(PermissionFilter("can_manage"), F.text == "نَافِذَةُ المَوَادَ")
 async def materials_entry(message: Message, state: FSMContext) -> None:
     await state.set_state(MState.browsing)
     await state.update_data(folder_id=None)
     await render_admin(message)
 
 
-@router.message(MState.browsing, AdminFilter(), F.text == "إضافة مجلد")
+@router.message(MState.browsing, PermissionFilter("can_manage"), F.text == "إضافة مجلد")
 async def add_folder_prompt(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(parent_id=data.get("folder_id"))
@@ -159,7 +159,7 @@ async def add_folder_prompt(message: Message, state: FSMContext) -> None:
     await message.answer("✏️ أرسل اسم المجلد الجديد:")
 
 
-@router.message(MState.add_folder, AdminFilter())
+@router.message(MState.add_folder, PermissionFilter("can_manage"))
 async def add_folder_done(message: Message, state: FSMContext) -> None:
     name = message.text.strip()
     if not name:
@@ -174,7 +174,7 @@ async def add_folder_done(message: Message, state: FSMContext) -> None:
     await render_admin(message, data.get("parent_id"))
 
 
-@router.message(MState.browsing, AdminFilter(), F.text == "إضافة محتوى")
+@router.message(MState.browsing, PermissionFilter("can_manage"), F.text == "إضافة محتوى")
 async def add_item_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     if not fid:
@@ -190,7 +190,7 @@ async def add_item_prompt(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(MState.add_item_title, AdminFilter(), F.text.in_(["رجوع", "🔙 رجوع"]))
+@router.message(MState.add_item_title, PermissionFilter("can_manage"), F.text.in_(["رجوع", "🔙 رجوع"]))
 async def add_item_cancel(message: Message, state: FSMContext) -> None:
     old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
     if old and old.get("task") and not old["task"].done():
@@ -200,7 +200,7 @@ async def add_item_cancel(message: Message, state: FSMContext) -> None:
     await render_admin(message, fid)
 
 
-@router.message(MState.add_item_title, AdminFilter())
+@router.message(MState.add_item_title, PermissionFilter("can_manage"))
 async def add_item_title_save(message: Message, state: FSMContext) -> None:
     fo = getattr(message, "forward_origin", None)
     is_forwarded_or_media = bool(
@@ -258,7 +258,7 @@ def _sort_key_for_message(message: Message) -> tuple[int, int]:
     return (int(f_mid) if f_mid else 10**12, int(message.message_id))
 
 
-@router.message(MState.browsing, AdminFilter(), F.text == "تحويل شيتات")
+@router.message(MState.browsing, PermissionFilter("can_manage"), F.text == "تحويل شيتات")
 async def bulk_forward_start(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     if not fid:
@@ -277,7 +277,7 @@ async def bulk_forward_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(MState.bulk_forward_items, AdminFilter(), F.text.in_(["رجوع", "🔙 رجوع"]))
+@router.message(MState.bulk_forward_items, PermissionFilter("can_manage"), F.text.in_(["رجوع", "🔙 رجوع"]))
 async def bulk_forward_done(message: Message, state: FSMContext) -> None:
     old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
     if old and old.get("task") and not old["task"].done():
@@ -287,7 +287,7 @@ async def bulk_forward_done(message: Message, state: FSMContext) -> None:
     await render_admin(message, fid)
 
 
-@router.message(MState.bulk_forward_items, AdminFilter())
+@router.message(MState.bulk_forward_items, PermissionFilter("can_manage"))
 async def bulk_forward_receive(message: Message, state: FSMContext) -> None:
     uid = message.from_user.id
     fid = (await state.get_data()).get("folder_id")
@@ -350,7 +350,7 @@ async def bulk_forward_receive(message: Message, state: FSMContext) -> None:
 
 # ─── Delete by name ───
 
-@router.message(MState.browsing, AdminFilter(), F.text == "حذف")
+@router.message(MState.browsing, PermissionFilter("can_manage"), F.text == "حذف")
 async def delete_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     folders, items, _ = await _tree_view(fid)
@@ -366,7 +366,7 @@ async def delete_prompt(message: Message, state: FSMContext) -> None:
     await message.answer(msg)
 
 
-@router.message(MState.deleting, AdminFilter())
+@router.message(MState.deleting, PermissionFilter("can_manage"))
 async def delete_by_name(message: Message, state: FSMContext) -> None:
     name = message.text.strip()
     if not name:
@@ -394,7 +394,7 @@ async def delete_by_name(message: Message, state: FSMContext) -> None:
 
 
 
-@router.message(MState.browsing, AdminFilter())
+@router.message(MState.browsing, PermissionFilter("can_manage"))
 async def admin_navigate(message: Message, state: FSMContext) -> None:
     text = message.text.strip()
     pid = (await state.get_data()).get("folder_id")
@@ -440,7 +440,7 @@ async def admin_navigate(message: Message, state: FSMContext) -> None:
                     await message.answer("🔝", reply_markup=await admin_main_keyboard(user_obj.id))
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("rename_folder:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("rename_folder:"))
 async def rename_folder_cb(callback: CallbackQuery, state: FSMContext) -> None:
     folder_id = int(callback.data.split(":")[1])
     f = await get_folder(folder_id)
@@ -453,7 +453,7 @@ async def rename_folder_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("edit_folder_reply:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("edit_folder_reply:"))
 async def edit_folder_reply_cb(callback: CallbackQuery, state: FSMContext) -> None:
     folder_id = int(callback.data.split(":")[1])
     f = await get_folder(folder_id)
@@ -472,7 +472,7 @@ async def edit_folder_reply_cb(callback: CallbackQuery, state: FSMContext) -> No
     await callback.answer()
 
 
-@router.message(MState.edit_folder_reply, AdminFilter())
+@router.message(MState.edit_folder_reply, PermissionFilter("can_manage"))
 async def edit_folder_reply_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     folder_id = data.get("edit_reply_folder_id")
@@ -501,7 +501,7 @@ async def edit_folder_reply_save(message: Message, state: FSMContext) -> None:
     await render_admin(message, folder_id)
 
 
-@router.message(MState.rename_folder, AdminFilter())
+@router.message(MState.rename_folder, PermissionFilter("can_manage"))
 async def rename_folder_save(message: Message, state: FSMContext) -> None:
     new_name = message.text.strip()
     if not new_name:
@@ -523,7 +523,7 @@ async def rename_folder_save(message: Message, state: FSMContext) -> None:
     await render_admin(message, folder_id)
 
 
-@router.callback_query(AdminFilter(), F.data.startswith("confirm_delete_item:"))
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("confirm_delete_item:"))
 async def confirm_delete_item_cb(callback: CallbackQuery, state: FSMContext) -> None:
     item_id = int(callback.data.split(":")[1])
     item = await get_content_item(item_id)
@@ -767,7 +767,7 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
         return False
 
 
-@router.message(MState.edit_menu, AdminFilter())
+@router.message(MState.edit_menu, PermissionFilter("can_manage"))
 async def edit_menu_handler(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
@@ -832,7 +832,7 @@ async def edit_menu_handler(message: Message, state: FSMContext) -> None:
         await message.answer("❌ اختر من الأزرار أو حوّل المنشور/الاستبيان مباشرة.", reply_markup=content_edit_kb())
 
 
-@router.callback_query(AdminFilter(), F.data == "edit:cancel")
+@router.callback_query(PermissionFilter("can_manage"), F.data == "edit:cancel")
 async def edit_cancel_cb(callback: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
@@ -845,7 +845,7 @@ async def edit_cancel_cb(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.message(EditContentState.edit_title, AdminFilter())
+@router.message(EditContentState.edit_title, PermissionFilter("can_manage"))
 async def edit_title_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
@@ -865,7 +865,7 @@ async def edit_title_save(message: Message, state: FSMContext) -> None:
     await message.answer(t, reply_markup=content_edit_kb())
 
 
-@router.message(EditContentState.add_link, AdminFilter())
+@router.message(EditContentState.add_link, PermissionFilter("can_manage"))
 async def edit_addlink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
@@ -967,7 +967,7 @@ async def _add_one_link(message: Message, item_id: int, url: str) -> bool:
         return False
 
 
-@router.message(EditContentState.delete_link, AdminFilter())
+@router.message(EditContentState.delete_link, PermissionFilter("can_manage"))
 async def edit_dellink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")

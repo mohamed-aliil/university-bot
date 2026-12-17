@@ -6,12 +6,12 @@ from functools import wraps
 # Avoiding 3-5 Supabase round-trips per message makes normal users as fast
 # as admins (who skip these checks).
 
-_registry: dict[str, tuple] = {}
-_lock = asyncio.Lock()
+_registry: dict[tuple, tuple[float, object]] = {}
+_inflight: dict[tuple, asyncio.Lock] = {}
 
 
 def ttl_cache(name: str, ttl: float = 10.0, max_size: int = 2048):
-    """Decorator: cache an async function result for `ttl` seconds by args."""
+    """Decorator: cache an async function result for `ttl` seconds by args with stampede protection."""
     def deco(fn):
         key_prefix = name
 
@@ -20,28 +20,42 @@ def ttl_cache(name: str, ttl: float = 10.0, max_size: int = 2048):
             key = (key_prefix, args, frozenset(kwargs.items()))
             now = time.monotonic()
             entry = _registry.get(key)
-            if entry and now - entry[0] < ttl:
+            if entry is not None and now - entry[0] < ttl:
                 return entry[1]
-            result = await fn(*args, **kwargs)
-            _registry[key] = (now, result)
-            if len(_registry) > max_size:
-                # crude eviction: drop oldest third
-                sorted_items = sorted(_registry.items(), key=lambda kv: kv[1][0])
-                for k, _ in sorted_items[: max_size // 3]:
-                    _registry.pop(k, None)
-            return result
+
+            key_lock = _inflight.get(key)
+            if key_lock is None:
+                key_lock = asyncio.Lock()
+                _inflight[key] = key_lock
+
+            try:
+                async with key_lock:
+                    now = time.monotonic()
+                    entry = _registry.get(key)
+                    if entry is not None and now - entry[0] < ttl:
+                        return entry[1]
+                    result = await fn(*args, **kwargs)
+                    _registry[key] = (time.monotonic(), result)
+                    if len(_registry) > max_size:
+                        sorted_items = sorted(_registry.items(), key=lambda kv: kv[1][0])
+                        for k, _ in sorted_items[: max_size // 3]:
+                            _registry.pop(k, None)
+                    return result
+            finally:
+                if not key_lock.locked():
+                    _inflight.pop(key, None)
+
         return wrapper
     return deco
 
 
-def invalidate_cache(name: str | None = None):
+def invalidate_cache(name: str | None = None) -> None:
     """Drop all cached entries, or only those for the given cache name."""
     global _registry
     if name is None:
         _registry = {}
         return
-    drop = [k for k in _registry if k[0] == name]
-    for k in drop:
+    for k in [k for k in list(_registry.keys()) if k[0] == name]:
         _registry.pop(k, None)
 
 
@@ -52,15 +66,16 @@ def invalidate_cache_key(name: str, *args, **kwargs) -> None:
 
 def peek_cache(name: str):
     """Return the currently-cached value for the first entry named `name`
-    (any args), or None when not cached. For in-place patching."""
-    for k, entry in _registry.items():
+    (any args), or None when not cached."""
+    for k, entry in list(_registry.items()):
         if k[0] == name:
             return entry[1]
     return None
 
 
 def patch_cache(name: str, value) -> None:
-    """Replace the cached value for all entries named `name`."""
+    """Atomically replace the cached value for all entries named `name`."""
+    now = time.monotonic()
     for k in list(_registry.keys()):
         if k[0] == name:
-            _registry[k] = (time.monotonic(), value)
+            _registry[k] = (now, value)

@@ -23,6 +23,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from config import settings
 from database.crud import (
+    get_admin_permissions,
     get_all_publish_channels,
     get_news_channel_id,
     is_admin_user,
@@ -63,7 +64,7 @@ from database.quiz_crud import (
     set_quiz_protect_content,
     toggle_quiz_branding,
 )
-from filters import AdminFilter
+from filters import AdminFilter, SuperAdminFilter, PermissionFilter
 from filters.admin import is_in_user_mode
 from keyboards.reply import main_keyboard, settings_keyboard
 from services.quiz_service import (
@@ -434,7 +435,16 @@ async def _settings_status_text(bot: Bot) -> str:
     )
 
 
-@router.message(AdminFilter(), F.text.in_(["إعدادات الكويزات", "📝 إعدادات الكويزات"]))
+async def _can_manage_quizzes(user_id: int) -> bool:
+    if is_in_user_mode(user_id):
+        return False
+    if user_id in settings.admin_ids:
+        return True
+    perms = await get_admin_permissions(user_id)
+    return bool(perms and perms.get("is_admin") and perms.get("can_manage"))
+
+
+@router.message(SuperAdminFilter(), F.text.in_(["إعدادات الكويزات", "📝 إعدادات الكويزات"]))
 async def quiz_settings_entry(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.menu)
     await message.answer(
@@ -443,33 +453,33 @@ async def quiz_settings_entry(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.menu, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_back(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer("الإعدادات:", reply_markup=settings_keyboard())
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "التشغيل والظهور")
+@router.message(QuizSettingsState.menu, SuperAdminFilter(), F.text == "التشغيل والظهور")
 async def quiz_settings_open_status(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.status_menu)
     await message.answer("التشغيل والظهور:", reply_markup=build_quiz_status_kb())
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "الحماية والتوقيع")
+@router.message(QuizSettingsState.menu, SuperAdminFilter(), F.text == "الحماية والتوقيع")
 async def quiz_settings_open_protection(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.protection_menu)
     await message.answer("الحماية والتوقيع:", reply_markup=await build_quiz_protection_kb())
 
 
-@router.message(QuizSettingsState.menu, AdminFilter(), F.text == "إعدادات الاختبار")
+@router.message(QuizSettingsState.menu, SuperAdminFilter(), F.text == "إعدادات الاختبار")
 async def quiz_settings_open_exam(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.exam_menu)
     await message.answer("إعدادات الاختبار:", reply_markup=await build_quiz_exam_kb())
 
 
-@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
-@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.status_menu, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.protection_menu, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_sub_back(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.menu)
     await message.answer(
@@ -478,7 +488,7 @@ async def quiz_settings_sub_back(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(["تشغيل الكويزات", "إيقاف الكويزات"]))
+@router.message(QuizSettingsState.status_menu, SuperAdminFilter(), F.text.in_(["تشغيل الكويزات", "إيقاف الكويزات"]))
 async def quiz_settings_toggle_active(message: Message) -> None:
     await set_quiz_active(message.text == "تشغيل الكويزات")
     await message.answer(
@@ -487,7 +497,7 @@ async def quiz_settings_toggle_active(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.status_menu, AdminFilter(), F.text.in_(["إظهار زر الكويزات", "إخفاء زر الكويزات"]))
+@router.message(QuizSettingsState.status_menu, SuperAdminFilter(), F.text.in_(["إظهار زر الكويزات", "إخفاء زر الكويزات"]))
 async def quiz_settings_toggle_hidden(message: Message) -> None:
     await set_quiz_hidden(message.text == "إخفاء زر الكويزات")
     await message.answer(
@@ -496,7 +506,7 @@ async def quiz_settings_toggle_hidden(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("منع التوجيه:"))
+@router.message(QuizSettingsState.protection_menu, SuperAdminFilter(), F.text.startswith("منع التوجيه:"))
 async def quiz_settings_toggle_protect(message: Message) -> None:
     cur = await get_quiz_protect_content()
     await set_quiz_protect_content(not cur)
@@ -506,7 +516,7 @@ async def quiz_settings_toggle_protect(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("توقيع البوت:"))
+@router.message(QuizSettingsState.protection_menu, SuperAdminFilter(), F.text.startswith("توقيع البوت:"))
 async def quiz_settings_toggle_branding(message: Message) -> None:
     cur = await get_quiz_branding_enabled()
     await set_quiz_branding_enabled(not cur)
@@ -516,7 +526,7 @@ async def quiz_settings_toggle_branding(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text.startswith("مكان التوقيع:"))
+@router.message(QuizSettingsState.protection_menu, SuperAdminFilter(), F.text.startswith("مكان التوقيع:"))
 async def quiz_settings_cycle_branding_place(message: Message) -> None:
     cur = await get_quiz_branding_place()
     idx = _BRAND_PLACE_CYCLE.index(cur) if cur in _BRAND_PLACE_CYCLE else 0
@@ -527,7 +537,7 @@ async def quiz_settings_cycle_branding_place(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("المؤقت الافتراضي:"))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.startswith("المؤقت الافتراضي:"))
 async def quiz_settings_edit_timer_prompt(message: Message, state: FSMContext) -> None:
     cur = await get_quiz_default_timer()
     await state.set_state(QuizSettingsState.editing_timer)
@@ -542,7 +552,7 @@ async def quiz_settings_edit_timer_prompt(message: Message, state: FSMContext) -
     )
 
 
-@router.message(QuizSettingsState.editing_timer, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.editing_timer, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_edit_timer_cancel(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.exam_menu)
     await message.answer(
@@ -551,7 +561,7 @@ async def quiz_settings_edit_timer_cancel(message: Message, state: FSMContext) -
     )
 
 
-@router.message(QuizSettingsState.editing_timer, AdminFilter())
+@router.message(QuizSettingsState.editing_timer, SuperAdminFilter())
 async def quiz_settings_edit_timer_save(message: Message, state: FSMContext) -> None:
     txt = (message.text or "").strip()
     if txt in ("بدون وقت", "0"):
@@ -570,7 +580,7 @@ async def quiz_settings_edit_timer_save(message: Message, state: FSMContext) -> 
     )
 
 
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("العرض:"))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.startswith("العرض:"))
 async def quiz_settings_toggle_mode(message: Message) -> None:
     cur = await get_quiz_delivery_mode()
     await set_quiz_delivery_mode("batch" if cur == "sequential" else "sequential")
@@ -580,7 +590,7 @@ async def quiz_settings_toggle_mode(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("الخلط الافتراضي:"))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.startswith("الخلط الافتراضي:"))
 async def quiz_settings_toggle_default_shuffle(message: Message) -> None:
     cur = await get_quiz_default_shuffle()
     await set_quiz_default_shuffle(not cur)
@@ -591,7 +601,7 @@ async def quiz_settings_toggle_default_shuffle(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("حد الأسئلة:"))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.startswith("حد الأسئلة:"))
 async def quiz_settings_edit_max_q_prompt(message: Message, state: FSMContext) -> None:
     cur = await get_quiz_max_questions()
     await state.set_state(QuizSettingsState.editing_max_q)
@@ -606,7 +616,7 @@ async def quiz_settings_edit_max_q_prompt(message: Message, state: FSMContext) -
     )
 
 
-@router.message(QuizSettingsState.editing_max_q, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.editing_max_q, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_edit_max_q_cancel(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.exam_menu)
     await message.answer(
@@ -615,7 +625,7 @@ async def quiz_settings_edit_max_q_cancel(message: Message, state: FSMContext) -
     )
 
 
-@router.message(QuizSettingsState.editing_max_q, AdminFilter())
+@router.message(QuizSettingsState.editing_max_q, SuperAdminFilter())
 async def quiz_settings_edit_max_q_save(message: Message, state: FSMContext) -> None:
     txt = (message.text or "").strip()
     if txt == "الكل" or txt == "0":
@@ -633,7 +643,7 @@ async def quiz_settings_edit_max_q_save(message: Message, state: FSMContext) -> 
     )
 
 
-@router.message(QuizSettingsState.exam_menu, AdminFilter(), F.text.startswith("تحكم الطالب:"))
+@router.message(QuizSettingsState.exam_menu, SuperAdminFilter(), F.text.startswith("تحكم الطالب:"))
 async def quiz_settings_toggle_student_cfg(message: Message) -> None:
     cur = await get_quiz_allow_student_config()
     await set_quiz_allow_student_config(not cur)
@@ -643,7 +653,7 @@ async def quiz_settings_toggle_student_cfg(message: Message) -> None:
     )
 
 
-@router.message(QuizSettingsState.protection_menu, AdminFilter(), F.text == "تعديل نص التوقيع")
+@router.message(QuizSettingsState.protection_menu, SuperAdminFilter(), F.text == "تعديل نص التوقيع")
 async def quiz_settings_edit_branding_prompt(message: Message, state: FSMContext) -> None:
     uname = await _get_bot_username(message.bot)
     cur = await get_quiz_branding_text(uname)
@@ -657,7 +667,7 @@ async def quiz_settings_edit_branding_prompt(message: Message, state: FSMContext
     )
 
 
-@router.message(QuizSettingsState.editing_branding, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizSettingsState.editing_branding, SuperAdminFilter(), F.text.in_(_BACK_TEXTS))
 async def quiz_settings_edit_branding_cancel(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizSettingsState.protection_menu)
     await message.answer(
@@ -666,7 +676,7 @@ async def quiz_settings_edit_branding_cancel(message: Message, state: FSMContext
     )
 
 
-@router.message(QuizSettingsState.editing_branding, AdminFilter())
+@router.message(QuizSettingsState.editing_branding, SuperAdminFilter())
 async def quiz_settings_edit_branding_save(message: Message, state: FSMContext) -> None:
     txt = (message.text or "").strip()
     if not txt or len(txt) > 80:
@@ -684,7 +694,7 @@ async def quiz_settings_edit_branding_save(message: Message, state: FSMContext) 
 # 2. ADMIN QUIZ TREE & JSON IMPORT (with merged prompt button)
 # ═══════════════════════════════════════════════════════════════
 
-@router.message(AdminFilter(), F.text.in_(["نَافِذَةُ الكُوِيزَات", "📝 نَافِذَةُ الكُوِيزَات"]))
+@router.message(PermissionFilter("can_manage"), F.text.in_(["نَافِذَةُ الكُوِيزَات", "📝 نَافِذَةُ الكُوِيزَات"]))
 async def quiz_admin_entry(message: Message, state: FSMContext) -> None:
     await state.set_state(QuizAdminState.browsing)
     await state.update_data(folder_id=None)
@@ -693,7 +703,7 @@ async def quiz_admin_entry(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "quiz_show_prompt")
 async def quiz_show_prompt_callback(callback: CallbackQuery) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
     prompt_text = get_ready_prompt()
@@ -704,7 +714,7 @@ async def quiz_show_prompt_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "إضافة مجلد")
+@router.message(QuizAdminState.browsing, PermissionFilter("can_manage"), F.text == "إضافة مجلد")
 async def quiz_admin_add_folder_prompt(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     await state.update_data(parent_id=data.get("folder_id"))
@@ -712,7 +722,7 @@ async def quiz_admin_add_folder_prompt(message: Message, state: FSMContext) -> N
     await message.answer("أرسل اسم مجلد الكويزات الجديد:", reply_markup=_back_kb())
 
 
-@router.message(QuizAdminState.add_folder, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.add_folder, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_admin_add_folder_cancel(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     pid = data.get("parent_id")
@@ -721,7 +731,7 @@ async def quiz_admin_add_folder_cancel(message: Message, state: FSMContext) -> N
     await _render_admin_folder(message, pid)
 
 
-@router.message(QuizAdminState.add_folder, AdminFilter())
+@router.message(QuizAdminState.add_folder, PermissionFilter("can_manage"))
 async def quiz_admin_add_folder_save(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if not name:
@@ -737,7 +747,7 @@ async def quiz_admin_add_folder_save(message: Message, state: FSMContext) -> Non
     await _render_admin_folder(message, pid)
 
 
-@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "إضافة كويز")
+@router.message(QuizAdminState.browsing, PermissionFilter("can_manage"), F.text == "إضافة كويز")
 async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     if not fid:
@@ -755,14 +765,14 @@ async def quiz_admin_import_prompt(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(QuizAdminState.waiting_title, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.waiting_title, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_admin_title_cancel(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.waiting_title, AdminFilter())
+@router.message(QuizAdminState.waiting_title, PermissionFilter("can_manage"))
 async def quiz_admin_title_receive(message: Message, state: FSMContext) -> None:
     txt = (message.text or "").strip()
     if not txt:
@@ -793,7 +803,7 @@ async def quiz_admin_title_receive(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(QuizAdminState.waiting_json, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.waiting_json, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_admin_import_cancel(message: Message, state: FSMContext) -> None:
     buf = _JSON_BUFFERS.pop(message.from_user.id, None)
     if buf and buf.get("task") and not buf["task"].done():
@@ -870,7 +880,7 @@ async def _process_quiz_json_payload(message: Message, state: FSMContext, raw_te
     await message.answer("\n".join(preview_lines), reply_markup=builder.as_markup())
 
 
-@router.message(QuizAdminState.waiting_json, AdminFilter())
+@router.message(QuizAdminState.waiting_json, PermissionFilter("can_manage"))
 async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None:
     uid = message.from_user.id
 
@@ -940,7 +950,7 @@ async def quiz_admin_import_receive(message: Message, state: FSMContext) -> None
 
 @router.callback_query(F.data.startswith("quiz_save:"))
 async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
 
@@ -999,7 +1009,7 @@ async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -
 
 # ─── Delete folder or quiz ───
 
-@router.message(QuizAdminState.browsing, AdminFilter(), F.text == "حذف")
+@router.message(QuizAdminState.browsing, PermissionFilter("can_manage"), F.text == "حذف")
 async def quiz_admin_delete_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     folders = await get_quiz_folders(fid)
@@ -1022,14 +1032,14 @@ async def quiz_admin_delete_prompt(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(QuizAdminState.deleting, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.deleting, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_admin_delete_cancel(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.deleting, AdminFilter())
+@router.message(QuizAdminState.deleting, PermissionFilter("can_manage"))
 async def quiz_admin_delete_execute(message: Message, state: FSMContext) -> None:
     text = (message.text or "").strip()
     fid = (await state.get_data()).get("folder_id")
@@ -1065,7 +1075,7 @@ async def quiz_admin_delete_execute(message: Message, state: FSMContext) -> None
 
 @router.callback_query(F.data.startswith("qfolder_ren:"))
 async def quiz_folder_rename_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
     fid = int(callback.data.split(":", 1)[1])
@@ -1075,14 +1085,14 @@ async def quiz_folder_rename_start(callback: CallbackQuery, state: FSMContext) -
     await callback.answer()
 
 
-@router.message(QuizAdminState.rename_folder, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.rename_folder, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_folder_rename_cancel(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.rename_folder, AdminFilter())
+@router.message(QuizAdminState.rename_folder, PermissionFilter("can_manage"))
 async def quiz_folder_rename_save(message: Message, state: FSMContext) -> None:
     new_name = (message.text or "").strip()
     data = await state.get_data()
@@ -1096,7 +1106,7 @@ async def quiz_folder_rename_save(message: Message, state: FSMContext) -> None:
 
 # ─── Admin browsing & back ───
 
-@router.message(QuizAdminState.browsing, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.browsing, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_admin_back(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     if fid:
@@ -1139,7 +1149,7 @@ async def _send_admin_quiz_card(target_msg: Message, quiz_id: int, edit: bool = 
         await target_msg.answer(text, reply_markup=builder.as_markup())
 
 
-@router.message(QuizAdminState.browsing, AdminFilter())
+@router.message(QuizAdminState.browsing, PermissionFilter("can_manage"))
 async def quiz_admin_navigate(message: Message, state: FSMContext) -> None:
     text = (message.text or "").strip()
     fid = (await state.get_data()).get("folder_id")
@@ -1169,7 +1179,7 @@ async def quiz_admin_navigate(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("qadm:"))
 async def quiz_admin_card_action(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
 
@@ -1227,14 +1237,14 @@ async def quiz_admin_card_action(callback: CallbackQuery, state: FSMContext) -> 
         return
 
 
-@router.message(QuizAdminState.rename_quiz, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.rename_quiz, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_rename_cancel(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.rename_quiz, AdminFilter())
+@router.message(QuizAdminState.rename_quiz, PermissionFilter("can_manage"))
 async def quiz_rename_save(message: Message, state: FSMContext) -> None:
     new_title = (message.text or "").strip()
     data = await state.get_data()
@@ -1310,7 +1320,7 @@ async def _publish_quiz_to_channel(bot: Bot, quiz_id: int, target_chat: str | in
         return False, f"فشل النشر في القناة:\n{e}"
 
 
-@router.callback_query(F.data == "qpub_cancel")
+@router.callback_query(PermissionFilter("can_manage"), F.data == "qpub_cancel")
 async def quiz_pub_cancel(callback: CallbackQuery) -> None:
     await callback.message.edit_text("تم إلغاء النشر.")
     await callback.answer()
@@ -1318,7 +1328,7 @@ async def quiz_pub_cancel(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("qpub:"))
 async def quiz_pub_execute(callback: CallbackQuery) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
     _, qid_str, channel_id = callback.data.split(":", 2)
@@ -1337,7 +1347,7 @@ async def quiz_pub_execute(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("qpub_custom:"))
 async def quiz_pub_custom_start(callback: CallbackQuery, state: FSMContext) -> None:
-    if callback.from_user.id not in settings.admin_ids and not await is_admin_user(callback.from_user.id):
+    if not await _can_manage_quizzes(callback.from_user.id):
         await callback.answer("غير مصرح.", show_alert=True)
         return
     qid = int(callback.data.split(":", 1)[1])
@@ -1351,14 +1361,14 @@ async def quiz_pub_custom_start(callback: CallbackQuery, state: FSMContext) -> N
     await callback.answer()
 
 
-@router.message(QuizAdminState.publish_custom_channel, AdminFilter(), F.text.in_(_BACK_TEXTS))
+@router.message(QuizAdminState.publish_custom_channel, PermissionFilter("can_manage"), F.text.in_(_BACK_TEXTS))
 async def quiz_pub_custom_cancel(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     await state.set_state(QuizAdminState.browsing)
     await _render_admin_folder(message, fid)
 
 
-@router.message(QuizAdminState.publish_custom_channel, AdminFilter())
+@router.message(QuizAdminState.publish_custom_channel, PermissionFilter("can_manage"))
 async def quiz_pub_custom_send(message: Message, state: FSMContext) -> None:
     target = (message.text or "").strip()
     data = await state.get_data()
