@@ -556,7 +556,7 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
     if message.text:
         all_replies = await get_all_autoreplies()
         for ar in all_replies:
-            if ar.trigger == message.text.strip():
+            if ar.trigger == (message.text or "").strip():
                 reply_text = ar.response
                 break
 
@@ -612,7 +612,7 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
             user_message_type=last_msg.message_type if last_msg else "text",
             admin_reply=reply_text or message.caption or "رسالة وسائط",
             action_type="quick_reply" if message.text and reply_text != message.text else "reply",
-            details=f"رد سريع: {message.text.strip()}" if message.text and reply_text != message.text else None,
+            details=f"رد سريع: {(message.text or "").strip()}" if message.text and reply_text != message.text else None,
         )
         await message.answer(
             f"✅ تم إرسال ردك إلى {html_mod.escape(str(reply_user_name))} بنجاح.",
@@ -696,7 +696,7 @@ async def add_admin_start(message: Message, state: FSMContext) -> None:
 @router.message(AddAdminState.waiting_for_id, SuperAdminFilter())
 async def add_admin_confirm(message: Message, state: FSMContext) -> None:
     try:
-        target_id = int(message.text.strip())
+        target_id = int((message.text or "").strip())
     except ValueError:
         await message.answer("❌ معرف غير صالح. أرسل رقم صحيح.")
         return
@@ -790,7 +790,7 @@ async def remove_admin_start(message: Message, state: FSMContext) -> None:
 @router.message(RemoveAdminState.waiting_for_id, SuperAdminFilter())
 async def remove_admin_confirm(message: Message, state: FSMContext) -> None:
     try:
-        target_id = int(message.text.strip())
+        target_id = int((message.text or "").strip())
     except ValueError:
         await message.answer("❌ معرف غير صالح. أرسل رقم صحيح.")
         return
@@ -1035,7 +1035,7 @@ async def add_reply_trigger(message: Message, state: FSMContext) -> None:
 
 @router.message(AddReplyState.waiting_for_trigger, PermissionFilter("can_manage"))
 async def add_reply_response(message: Message, state: FSMContext) -> None:
-    await state.update_data(trigger=message.text.strip())
+    await state.update_data(trigger=(message.text or "").strip())
     await state.set_state(AddReplyState.waiting_for_response)
     await message.answer(
         "✏️ أرسل الرد الذي تريده:\nمثال: وعليكم السلام ورحمة الله وبركاته",
@@ -1046,7 +1046,7 @@ async def add_reply_response(message: Message, state: FSMContext) -> None:
 @router.message(AddReplyState.waiting_for_response, PermissionFilter("can_manage"))
 async def add_reply_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
-    ar = await add_autoreply(data["trigger"], message.text.strip())
+    ar = await add_autoreply(data["trigger"], (message.text or "").strip())
     await message.answer(
         f"✅ تمت إضافة الرد السريع!\n🔑 {ar.trigger}\n💬 {ar.response}",
         reply_markup=await admin_main_keyboard(message.from_user.id),
@@ -1067,7 +1067,7 @@ async def remove_reply_start(message: Message, state: FSMContext) -> None:
 @router.message(RemoveReplyState.waiting_for_id, PermissionFilter("can_manage"))
 async def remove_reply_confirm(message: Message, state: FSMContext) -> None:
     try:
-        reply_id = int(message.text.strip())
+        reply_id = int((message.text or "").strip())
     except ValueError:
         await message.answer("❌ رقم غير صالح.")
         return
@@ -1216,7 +1216,7 @@ async def communication_button(message: Message, state: FSMContext) -> None:
 async def add_news_template_start(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
     if cur == AddNewsTemplateState.waiting_name.state:
-        name = message.text.strip()
+        name = (message.text or "").strip()
         ok = await add_template(name)
         if ok:
             await message.answer(f"✅ تم إضافة القالب: {name}", reply_markup=customize_news_keyboard())
@@ -1230,7 +1230,7 @@ async def add_news_template_start(message: Message, state: FSMContext) -> None:
 
 @router.message(AddNewsTemplateState.waiting_name, SuperAdminFilter())
 async def add_news_template_save(message: Message, state: FSMContext) -> None:
-    name = message.text.strip()
+    name = (message.text or "").strip()
     ok = await add_template(name)
     if ok:
         await message.answer(f"✅ تم إضافة القالب: {name}", reply_markup=customize_news_keyboard())
@@ -1243,7 +1243,7 @@ async def add_news_template_save(message: Message, state: FSMContext) -> None:
 async def remove_news_template_start(message: Message, state: FSMContext) -> None:
     cur = await state.get_state()
     if cur == RemoveNewsTemplateState.waiting_name.state:
-        name = message.text.strip()
+        name = (message.text or "").strip()
         ok = await remove_template(name)
         if ok:
             await message.answer(f"✅ تم حذف القالب: {name}", reply_markup=customize_news_keyboard())
@@ -1257,7 +1257,7 @@ async def remove_news_template_start(message: Message, state: FSMContext) -> Non
 
 @router.message(RemoveNewsTemplateState.waiting_name, SuperAdminFilter())
 async def remove_news_template_save(message: Message, state: FSMContext) -> None:
-    name = message.text.strip()
+    name = (message.text or "").strip()
     ok = await remove_template(name)
     if ok:
         await message.answer(f"✅ تم حذف القالب: {name}", reply_markup=customize_news_keyboard())
@@ -1490,7 +1490,7 @@ async def view_news_channel(message: Message) -> None:
 @router.message(NewsChannelState.waiting_channel, SuperAdminFilter())
 async def set_news_channel_save(message: Message, state: FSMContext) -> None:
     from database.crud import set_news_channel_id
-    text = message.text.strip()
+    text = (message.text or "").strip()
     match = re.search(r"(?:https?://)?t\.me/([a-zA-Z_]\w+)", text)
     channel_id = text
     if match:
@@ -1799,7 +1799,7 @@ async def edit_permissions_kb(message: Message, state: FSMContext) -> None:
 @router.message(EditPermsState.waiting_for_id, SuperAdminFilter())
 async def edit_permissions_show(message: Message, state: FSMContext) -> None:
     try:
-        target_id = int(message.text.strip())
+        target_id = int((message.text or "").strip())
     except ValueError:
         await message.answer("❌ معرف غير صالح. أرسل رقم صحيح.")
         return
@@ -2123,7 +2123,7 @@ async def sendmsg_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(SendMsgState.waiting_for_id, PermissionFilter("can_manage"))
 async def sendmsg_get_id(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     target_id = None
     target_name = None
 
@@ -2277,7 +2277,7 @@ async def broadcast_start(message: Message, state: FSMContext) -> None:
 @router.message(BroadcastState.waiting_for_msg, PermissionFilter("can_manage"))
 async def broadcast_preview(message: Message, state: FSMContext) -> None:
     uid = message.from_user.id
-    if message.text and message.text.strip() in ("رجوع", "رجوع"):
+    if message.text and (message.text or "").strip() in ("رجوع", "رجوع"):
         _clear_broadcast_buffer(uid)
         await state.clear()
         await message.answer("تم إلغاء الإرسال.", reply_markup=await admin_main_keyboard(uid))
@@ -2385,7 +2385,7 @@ async def logs_show(message: Message, state: FSMContext) -> None:
         "remove_admin": "➖ إزالة مشرف",
     }
 
-    text = message.text.strip()
+    text = (message.text or "").strip()
     admin_id = None
 
     if text.startswith("@"):

@@ -116,10 +116,28 @@ async def on_startup(app: web.Application) -> None:
         except Exception:
             pass
     asyncio.create_task(_warm_caches())
+
+    async def _db_keepalive() -> None:
+        from sqlalchemy import text as _sql
+        from database.database import engine as _db_engine
+        while True:
+            await asyncio.sleep(90)
+            try:
+                async with _db_engine.connect() as conn:
+                    await conn.execute(_sql("SELECT 1"))
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                pass
+
+    app["db_keepalive_task"] = asyncio.create_task(_db_keepalive())
     logger.info("Bot ready.")
 
 
 async def on_shutdown(app: web.Application) -> None:
+    ka = app.get("db_keepalive_task")
+    if ka and not ka.done():
+        ka.cancel()
     await close_http_session()
     await app["bot"].delete_webhook()
 

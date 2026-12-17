@@ -111,7 +111,7 @@ async def add_required_channel_start(message: Message, state: FSMContext) -> Non
 
 @router.message(ChannelManageState.waiting_required_channel, SuperAdminFilter())
 async def add_required_channel_link(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     match = re.search(r"(?:https?://)?t\.me/([a-zA-Z_]\w+)", text)
     chat_id = None
     channel_username = None
@@ -153,7 +153,7 @@ async def add_required_channel_link(message: Message, state: FSMContext) -> None
 
 @router.message(ChannelManageState.waiting_required_message, SuperAdminFilter())
 async def add_required_channel_message(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     data = await state.get_data()
     custom_msg = None if text == "/skip" else text
     await add_required_channel(
@@ -206,7 +206,7 @@ async def delete_required_channel_confirm(message: Message, state: FSMContext) -
     data = await state.get_data()
     channels = data.get("required_channels", [])
     try:
-        idx = int(message.text.strip()) - 1
+        idx = int((message.text or "").strip()) - 1
         if idx < 0 or idx >= len(channels):
             raise ValueError
     except ValueError:
@@ -242,7 +242,7 @@ async def add_publish_channel_start(message: Message, state: FSMContext) -> None
 
 @router.message(ChannelManageState.waiting_publish_channel, SuperAdminFilter())
 async def add_publish_channel_process(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     chat_id = None
     channel_username = None
     match = re.search(r"(?:https?://)?t\.me/([a-zA-Z_]\w+)", text)
@@ -308,7 +308,7 @@ async def delete_publish_channel_confirm(message: Message, state: FSMContext) ->
     data = await state.get_data()
     channels = data.get("publish_channels_list", [])
     try:
-        idx = int(message.text.strip()) - 1
+        idx = int((message.text or "").strip()) - 1
         if idx < 0 or idx >= len(channels):
             raise ValueError
     except ValueError:
@@ -415,7 +415,7 @@ async def add_channel_process(message: Message, state: FSMContext) -> None:
 
 @router.message(ChannelManageState.waiting_mode, SuperAdminFilter())
 async def add_channel_mode(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     data = await state.get_data()
 
     if text == "يدوي":
@@ -475,7 +475,7 @@ async def delete_channel_confirm(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     channels = data.get("channels_list", [])
     try:
-        idx = int(message.text.strip()) - 1
+        idx = int((message.text or "").strip()) - 1
         if idx < 0 or idx >= len(channels):
             raise ValueError
     except ValueError:

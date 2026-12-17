@@ -817,7 +817,7 @@ async def _get_all_autoreplies_cached() -> list[AutoReply]:
         return list(result.scalars().all())
 
 
-@ttl_cache("get_unread_count", ttl=10.0)
+@ttl_cache("get_unread_count", ttl=120.0)
 async def get_unread_count() -> int:
     async with async_session() as session:
         cnt = (

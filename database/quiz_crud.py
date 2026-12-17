@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from sqlalchemy import select, delete, func, insert
@@ -47,7 +48,10 @@ async def _get_qsetting(key: str) -> str | None:
 
 async def _set_qsetting(key: str, value: str) -> None:
     _SETTINGS_CACHE[key] = value
-    await set_bot_setting(key, value)
+    try:
+        asyncio.get_running_loop().create_task(set_bot_setting(key, value))
+    except RuntimeError:
+        await set_bot_setting(key, value)
 
 
 # ─── Sync helpers for fast keyboard rendering ───

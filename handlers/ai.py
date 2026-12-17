@@ -731,7 +731,7 @@ async def ai_delete_qa_start(message: Message, state: FSMContext) -> None:
 
 @router.message(AIAdminState.waiting_delete_id, PermissionFilter("can_manage"))
 async def ai_delete_qa_confirm(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     ids = set()
     for line in text.splitlines():
         line = line.strip()
@@ -2714,7 +2714,7 @@ async def ai_admin_article_title(message: Message, state: FSMContext) -> None:
 
 @router.message(AIAdminState.waiting_article_title, PermissionFilter("can_manage"))
 async def ai_admin_article_text_prompt(message: Message, state: FSMContext) -> None:
-    title = message.text.strip()
+    title = (message.text or "").strip()
     if title.lower() in ("لا", "لأ", "no"):
         title = ""
     await state.update_data(article_title=title)
@@ -2778,7 +2778,7 @@ async def ai_admin_view_articles(message: Message, state: FSMContext) -> None:
 
 @router.message(PermissionFilter("can_manage"), F.text.startswith("حذف "))
 async def ai_admin_delete_article(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
     parts = text.split()
     if len(parts) < 2:
         return
@@ -2802,7 +2802,7 @@ async def ai_admin_delete_article(message: Message, state: FSMContext) -> None:
 
 @router.message(PermissionFilter("can_manage"), F.text.startswith("عرض "))
 async def ai_admin_view_article_full(message: Message, state: FSMContext) -> None:
-    parts = message.text.strip().split()
+    parts = (message.text or "").strip().split()
     if len(parts) < 2:
         return
     try:

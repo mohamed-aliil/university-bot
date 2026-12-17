@@ -161,7 +161,7 @@ async def add_folder_prompt(message: Message, state: FSMContext) -> None:
 
 @router.message(MState.add_folder, PermissionFilter("can_manage"))
 async def add_folder_done(message: Message, state: FSMContext) -> None:
-    name = message.text.strip()
+    name = (message.text or "").strip()
     if not name:
         await message.answer("❌ الاسم فارغ.")
         return
@@ -368,7 +368,7 @@ async def delete_prompt(message: Message, state: FSMContext) -> None:
 
 @router.message(MState.deleting, PermissionFilter("can_manage"))
 async def delete_by_name(message: Message, state: FSMContext) -> None:
-    name = message.text.strip()
+    name = (message.text or "").strip()
     if not name:
         return
     fid = (await state.get_data()).get("folder_id")
@@ -396,7 +396,10 @@ async def delete_by_name(message: Message, state: FSMContext) -> None:
 
 @router.message(MState.browsing, PermissionFilter("can_manage"))
 async def admin_navigate(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer("لإضافة ملفات أو شيتات محوّلة، اضغط أولاً على «إضافة محتوى» داخل المجلد.")
+        return
     pid = (await state.get_data()).get("folder_id")
     folders, items, _ = await _tree_view(pid)
     folder_match = [f for f in folders if f.name == text]
@@ -480,7 +483,7 @@ async def edit_folder_reply_save(message: Message, state: FSMContext) -> None:
         await state.set_state(MState.browsing)
         await render_admin(message)
         return
-    text = message.text.strip()
+    text = (message.text or "").strip()
     if text == "رجوع":
         await state.set_state(MState.browsing)
         await render_admin(message, folder_id)
@@ -503,7 +506,7 @@ async def edit_folder_reply_save(message: Message, state: FSMContext) -> None:
 
 @router.message(MState.rename_folder, PermissionFilter("can_manage"))
 async def rename_folder_save(message: Message, state: FSMContext) -> None:
-    new_name = message.text.strip()
+    new_name = (message.text or "").strip()
     if not new_name:
         await message.answer("❌ الاسم فارغ.")
         return
@@ -971,14 +974,14 @@ async def _add_one_link(message: Message, item_id: int, url: str) -> bool:
 async def edit_dellink_save(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     item_id = data.get("edit_item_id")
-    text = message.text.strip()
+    text = (message.text or "").strip()
     if text == "رجوع":
         await state.set_state(MState.edit_menu)
         await message.answer("🔙 تم الإلغاء.", reply_markup=content_edit_kb())
         return
     links = await get_content_links(item_id)
     try:
-        idx = int(message.text.strip()) - 1
+        idx = int((message.text or "").strip()) - 1
         if idx < 0 or idx >= len(links):
             raise ValueError
     except ValueError:
@@ -1087,7 +1090,9 @@ async def student_back(message: Message, state: FSMContext) -> None:
 
 @router.message(SState.browsing)
 async def student_navigate(message: Message, state: FSMContext) -> None:
-    text = message.text.strip()
+    text = (message.text or "").strip()
+    if not text:
+        return
 
     if text in ("/start",):
         await state.clear()
