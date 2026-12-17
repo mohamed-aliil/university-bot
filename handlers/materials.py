@@ -33,7 +33,7 @@ def _spawn(coro) -> None:
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
 
-LINK_REGEX = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(\d+)")
+LINK_REGEX = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(?:\d+/)?(\d+)")
 
 def content_edit_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(

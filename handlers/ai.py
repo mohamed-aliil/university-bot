@@ -69,7 +69,7 @@ def _parse_pdf_bytes_sync(raw_pdf: bytes, max_pages: int = _MAX_PDF_PAGES) -> st
                 pages.append(f"[صفحة {pno}]\n{pt.strip()}")
     return "\n\n".join(pages)
 
-LINK_REGEX = re.compile(r"(?:https?://)?t\.me/(c/)?([a-zA-Z_]\w+|\d+)/(\d+)")
+LINK_REGEX = re.compile(r"(?:https?://)?t\.me/(c/)?([a-zA-Z_]\w+|\d+)/(?:\d+/)?(\d+)")
 
 
 def _resolve_channel_chat_id(ch: str, is_private_c: bool = False) -> int | str:

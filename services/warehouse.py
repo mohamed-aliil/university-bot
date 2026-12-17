@@ -12,7 +12,7 @@ from database.crud import get_all_materials, update_content_link_target
 
 logger = logging.getLogger(__name__)
 
-_LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(\d+)")
+_LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:c/)?([a-zA-Z_]\w+|\d+)/(?:\d+/)?(\d+)")
 
 # Subfolder names that represent exam/content subdivisions INSIDE a subject topic
 _SUBSECTION_KEYWORDS = (
