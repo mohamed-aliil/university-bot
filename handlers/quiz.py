@@ -317,14 +317,8 @@ def _quiz_admin_kb(folders: list, quizzes: list) -> ReplyKeyboardMarkup:
     if row:
         kb.append(row)
 
-    row = []
     for q in quizzes:
-        row.append(KeyboardButton(text=q.title))
-        if len(row) == 2:
-            kb.append(row)
-            row = []
-    if row:
-        kb.append(row)
+        kb.append([KeyboardButton(text=q.title)])
 
     kb.append([KeyboardButton(text="إضافة مجلد"), KeyboardButton(text="إضافة كويز")])
     kb.append([KeyboardButton(text="حذف"), KeyboardButton(text="رجوع")])
@@ -342,14 +336,8 @@ def _quiz_student_kb(folders: list, quizzes: list) -> ReplyKeyboardMarkup:
     if row:
         kb.append(row)
 
-    row = []
     for q in quizzes:
-        row.append(KeyboardButton(text=q.title))
-        if len(row) == 2:
-            kb.append(row)
-            row = []
-    if row:
-        kb.append(row)
+        kb.append([KeyboardButton(text=q.title)])
 
     kb.append([KeyboardButton(text="رجوع")])
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
