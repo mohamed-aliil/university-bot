@@ -11,7 +11,7 @@ from services.ttl_cache import ttl_cache, invalidate_cache
 
 
 def _invalidate_quiz_caches() -> None:
-    for name in ("quiz_folders", "quiz_folder", "quizzes_in_folder", "quiz_with_questions"):
+    for name in ("quiz_tree", "quiz_folders", "quiz_folder", "quizzes_in_folder", "quiz_with_questions"):
         invalidate_cache(name)
 
 QUIZ_HIDDEN_FILE = Path(__file__).parent.parent / "data" / ".quiz_hidden"
@@ -214,22 +214,36 @@ async def add_quiz_folder(name: str, parent_id: int | None = None) -> QuizFolder
     return folder
 
 
-@ttl_cache("quiz_folders", ttl=3600.0)
+@ttl_cache("quiz_tree", ttl=3600.0)
+async def get_quiz_tree() -> dict:
+    """Load all quiz folders, quiz metadata, and question counts in 1 lightweight session (no question bodies)."""
+    async with async_session() as session:
+        folders = list((await session.execute(select(QuizFolder).order_by(QuizFolder.id))).scalars().all())
+        quizzes = list((await session.execute(select(Quiz).order_by(Quiz.id))).scalars().all())
+        cnt_rows = (
+            await session.execute(
+                select(QuizQuestion.quiz_id, func.count(QuizQuestion.id)).group_by(QuizQuestion.quiz_id)
+            )
+        ).all()
+    q_counts = {int(qid): int(cnt) for qid, cnt in cnt_rows}
+    return {"folders": folders, "quizzes": quizzes, "q_counts": q_counts}
+
+
 async def get_quiz_folders(parent_id: int | None = None) -> list[QuizFolder]:
-    async with async_session() as session:
-        if parent_id is None:
-            stmt = select(QuizFolder).where(QuizFolder.parent_id.is_(None)).order_by(QuizFolder.id)
-        else:
-            stmt = select(QuizFolder).where(QuizFolder.parent_id == parent_id).order_by(QuizFolder.id)
-        result = await session.execute(stmt)
-        return list(result.scalars().all())
+    tree = await get_quiz_tree()
+    return [f for f in tree["folders"] if f.parent_id == parent_id]
 
 
-@ttl_cache("quiz_folder", ttl=3600.0)
 async def get_quiz_folder(folder_id: int) -> QuizFolder | None:
-    async with async_session() as session:
-        result = await session.execute(select(QuizFolder).where(QuizFolder.id == folder_id))
-        return result.scalar_one_or_none()
+    tree = await get_quiz_tree()
+    return next((f for f in tree["folders"] if f.id == folder_id), None)
+
+
+async def get_quiz_summaries_in_folder(folder_id: int) -> tuple[list[Quiz], dict[int, int]]:
+    """Instant (0ms) cached quiz list + question counts for folder browsing without loading question payloads."""
+    tree = await get_quiz_tree()
+    quizzes = [q for q in tree["quizzes"] if q.folder_id == folder_id]
+    return quizzes, tree["q_counts"]
 
 
 async def rename_quiz_folder(folder_id: int, new_name: str) -> bool:

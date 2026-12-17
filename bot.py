@@ -105,14 +105,14 @@ async def on_startup(app: web.Application) -> None:
     async def _warm_caches() -> None:
         try:
             from database.crud import get_all_materials, get_unread_count, get_all_autoreplies, get_all_admins
-            from database.quiz_crud import get_quiz_folders
+            from database.quiz_crud import get_quiz_tree
             from middlewares.subscription import _get_channels_cached
             await asyncio.gather(
                 get_all_materials(),
                 get_unread_count(),
                 get_all_autoreplies(),
                 get_all_admins(),
-                get_quiz_folders(None),
+                get_quiz_tree(),
                 _get_channels_cached(),
                 return_exceptions=True,
             )

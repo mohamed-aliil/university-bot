@@ -43,6 +43,7 @@ from database.quiz_crud import (
     get_quiz_folders,
     get_quiz_max_questions,
     get_quiz_protect_content,
+    get_quiz_summaries_in_folder,
     get_quiz_with_questions,
     get_quizzes_in_folder,
     is_quiz_active,
@@ -355,7 +356,7 @@ async def _return_main_menu(message: Message, state: FSMContext) -> None:
 
 async def _render_admin_folder(message: Message, folder_id: int | None) -> None:
     folders = await get_quiz_folders(folder_id)
-    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    quizzes, q_counts = await get_quiz_summaries_in_folder(folder_id) if folder_id else ([], {})
     if folder_id:
         f = await get_quiz_folder(folder_id)
         name = f.name if f else "?"
@@ -364,7 +365,7 @@ async def _render_admin_folder(message: Message, folder_id: int | None) -> None:
             lines.append("\nالكويزات:")
             for q in quizzes:
                 tag = "مع توقيع" if q.use_branding else "بدون توقيع"
-                lines.append(f"  - {q.title} ({len(q.questions)} سؤال | {tag})")
+                lines.append(f"  - {q.title} ({q_counts.get(q.id, 0)} سؤال | {tag})")
         rename_kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="تعديل اسم المجلد", callback_data=f"qfolder_ren:{folder_id}")]
         ])
@@ -376,7 +377,7 @@ async def _render_admin_folder(message: Message, folder_id: int | None) -> None:
 
 async def _render_student_folder(message: Message, folder_id: int | None) -> None:
     folders = await get_quiz_folders(folder_id)
-    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    quizzes, _ = await get_quiz_summaries_in_folder(folder_id) if folder_id else ([], {})
     if folder_id:
         f = await get_quiz_folder(folder_id)
         title = f.name if f else "الكويزات"
@@ -1001,7 +1002,7 @@ async def quiz_admin_save_callback(callback: CallbackQuery, state: FSMContext) -
 async def quiz_admin_delete_prompt(message: Message, state: FSMContext) -> None:
     fid = (await state.get_data()).get("folder_id")
     folders = await get_quiz_folders(fid)
-    quizzes = await get_quizzes_in_folder(fid) if fid else []
+    quizzes, _ = await get_quiz_summaries_in_folder(fid) if fid else ([], {})
     if not folders and not quizzes:
         await message.answer("لا يوجد شيء لحذفه هنا.")
         return
@@ -1043,7 +1044,7 @@ async def quiz_admin_delete_execute(message: Message, state: FSMContext) -> None
             await message.answer("المجلد غير موجود.")
     elif text.startswith("حذف كويز: "):
         target = text[len("حذف كويز: "):].strip()
-        quizzes = await get_quizzes_in_folder(fid) if fid else []
+        quizzes, _ = await get_quiz_summaries_in_folder(fid) if fid else ([], {})
         match = next((q for q in quizzes if q.title == target), None)
         if match:
             await remove_quiz(match.id)
@@ -1147,7 +1148,7 @@ async def quiz_admin_navigate(message: Message, state: FSMContext) -> None:
         return
 
     folders = await get_quiz_folders(fid)
-    quizzes = await get_quizzes_in_folder(fid) if fid else []
+    quizzes, _ = await get_quiz_summaries_in_folder(fid) if fid else ([], {})
 
     f_match = next((f for f in folders if f.name == text), None)
     if f_match:
@@ -1539,7 +1540,7 @@ async def quiz_student_navigate(message: Message, state: FSMContext) -> None:
 
     fid = (await state.get_data()).get("folder_id")
     folders = await get_quiz_folders(fid)
-    quizzes = await get_quizzes_in_folder(fid) if fid else []
+    quizzes, _ = await get_quiz_summaries_in_folder(fid) if fid else ([], {})
 
     f_match = next((f for f in folders if f.name == text), None)
     if f_match:
@@ -1697,7 +1698,7 @@ async def _finish_quiz_session(bot: Bot, user_id: int) -> None:
     # Restore folder keyboard at the bottom after quiz ends
     folder_id = sess.get("folder_id")
     folders = await get_quiz_folders(folder_id)
-    quizzes = await get_quizzes_in_folder(folder_id) if folder_id else []
+    quizzes, _ = await get_quiz_summaries_in_folder(folder_id) if folder_id else ([], {})
     is_adm = not is_in_user_mode(user_id) and (user_id in settings.admin_ids or await is_admin_user(user_id))
     back_kb = _quiz_admin_kb(folders, quizzes) if is_adm else _quiz_student_kb(folders, quizzes)
     await bot.send_message(chat_id, "يمكنك اختيار كويز آخر أو الضغط على رجوع:", reply_markup=back_kb)
