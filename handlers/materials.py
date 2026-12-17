@@ -533,98 +533,20 @@ async def rename_folder_save(message: Message, state: FSMContext) -> None:
     await render_admin(message, folder_id)
 
 
-# ─── Reorder sheets inside a folder ───
-
-async def _build_reorder_ui(folder_id: int) -> tuple[str, InlineKeyboardMarkup] | None:
-    _, items, f = await _tree_view(folder_id)
-    if not items:
-        return None
-    fname = f.name if f else "المجلد"
-    lines = [f"ترتيب الشيتات داخل «{fname}»:\n"]
-    rows: list[list[InlineKeyboardButton]] = []
-    n = len(items)
-    for idx, it in enumerate(items):
-        title = it.title or "بدون عنوان"
-        lines.append(f"{idx + 1}. {title}")
-        short_label = f"{idx + 1}. {title[:22]}" + ("…" if len(title) > 22 else "")
-        btn_row = [InlineKeyboardButton(text=short_label, callback_data="reord_noop")]
-        if idx > 0:
-            btn_row.append(InlineKeyboardButton(text="⬆️", callback_data=f"reord_mv:{folder_id}:{it.id}:up"))
-        if idx < n - 1:
-            btn_row.append(InlineKeyboardButton(text="⬇️", callback_data=f"reord_mv:{folder_id}:{it.id}:down"))
-        rows.append(btn_row)
-    rows.append([
-        InlineKeyboardButton(text="ترتيب سريع بالأرقام", callback_data=f"reord_fast:{folder_id}"),
-        InlineKeyboardButton(text="تم الحفظ", callback_data=f"reord_done:{folder_id}"),
-    ])
-    lines.append("\nاستخدم ⬆️ / ⬇️ لتحريك أي شيت، أو اضغط «ترتيب سريع بالأرقام».")
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-
-@router.callback_query(PermissionFilter("can_manage"), F.data == "reord_noop")
-async def reorder_noop_cb(callback: CallbackQuery) -> None:
-    await callback.answer()
-
+# ─── Reorder sheets inside a folder (by numbers) ───
 
 @router.callback_query(PermissionFilter("can_manage"), F.data.startswith("reorder_items:"))
-async def reorder_items_open_cb(callback: CallbackQuery) -> None:
-    folder_id = int(callback.data.split(":", 1)[1])
-    ui = await _build_reorder_ui(folder_id)
-    if not ui:
-        await callback.answer("لا توجد شيتات لترتيبها في هذا المجلد.", show_alert=True)
-        return
-    text, kb = ui
-    await callback.message.answer(text, reply_markup=kb, parse_mode=None)
-    await callback.answer()
-
-
-@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("reord_mv:"))
-async def reorder_items_move_cb(callback: CallbackQuery) -> None:
-    parts = callback.data.split(":")
-    if len(parts) != 4:
-        await callback.answer()
-        return
-    folder_id = int(parts[1])
-    item_id = int(parts[2])
-    direction = parts[3]
-
-    _, items, _ = await _tree_view(folder_id)
-    ids = [it.id for it in items]
-    if item_id not in ids:
-        await callback.answer("الشيت غير موجود.", show_alert=True)
-        return
-    idx = ids.index(item_id)
-    if direction == "up" and idx > 0:
-        ids[idx - 1], ids[idx] = ids[idx], ids[idx - 1]
-    elif direction == "down" and idx < len(ids) - 1:
-        ids[idx + 1], ids[idx] = ids[idx], ids[idx + 1]
-    else:
-        await callback.answer()
-        return
-
-    await reorder_content_items(folder_id, ids)
-    ui = await _build_reorder_ui(folder_id)
-    if ui:
-        text, kb = ui
-        try:
-            await callback.message.edit_text(text, reply_markup=kb, parse_mode=None)
-        except Exception:
-            pass
-    await callback.answer("تم التحريك")
-
-
-@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("reord_fast:"))
-async def reorder_items_fast_cb(callback: CallbackQuery, state: FSMContext) -> None:
+async def reorder_items_open_cb(callback: CallbackQuery, state: FSMContext) -> None:
     folder_id = int(callback.data.split(":", 1)[1])
     _, items, f = await _tree_view(folder_id)
     if len(items) < 2:
-        await callback.answer("يوجد أقل من شيتين في المجلد.", show_alert=True)
+        await callback.answer("يوجد أقل من شيتين لترتيبهما في هذا المجلد.", show_alert=True)
         return
     listing = "\n".join(f"{i}. {it.title or 'بدون عنوان'}" for i, it in enumerate(items, 1))
     await state.update_data(reorder_folder_id=folder_id, folder_id=folder_id)
     await state.set_state(MState.reorder_fast)
     await callback.message.answer(
-        f"ترتيب سريع للشيتات داخل «{f.name if f else ''}»:\n\n"
+        f"ترتيب الشيتات داخل «{f.name if f else ''}»:\n\n"
         f"{listing}\n\n"
         f"أرسل الأرقام بالترتيب الجديد مفصولة بمسافة (مثال: 3 1 2) أو اضغط رجوع للإلغاء:",
         reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
@@ -671,19 +593,6 @@ async def reorder_items_fast_save(message: Message, state: FSMContext) -> None:
     await message.answer("تم حفظ الترتيب الجديد بنجاح.")
     await state.set_state(MState.browsing)
     await render_admin(message, folder_id)
-
-
-@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("reord_done:"))
-async def reorder_items_done_cb(callback: CallbackQuery, state: FSMContext) -> None:
-    folder_id = int(callback.data.split(":", 1)[1])
-    try:
-        await callback.message.edit_text("تم حفظ ترتيب الشيتات بنجاح.")
-    except Exception:
-        pass
-    await state.set_state(MState.browsing)
-    await state.update_data(folder_id=folder_id)
-    await render_admin(callback.message, folder_id)
-    await callback.answer("تم الحفظ")
 
 
 @router.callback_query(PermissionFilter("can_manage"), F.data.startswith("confirm_delete_item:"))
