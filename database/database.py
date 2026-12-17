@@ -40,7 +40,12 @@ async def init_db():
             QuizFolder, Quiz, QuizQuestion, QuizAttempt, SheetIndex,
         )
         await conn.run_sync(Base.metadata.create_all)
-        # Lightweight migration: folders custom reply text (existing tables)
+        # Lightweight migrations for existing tables
         from sqlalchemy import text as _sql
         if _url.startswith("postgresql+asyncpg"):
             await conn.execute(_sql("ALTER TABLE folders ADD COLUMN IF NOT EXISTS reply_text TEXT"))
+            await conn.execute(_sql("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS order_index INTEGER NOT NULL DEFAULT 0"))
+        else:
+            cols_ci = {r[1] for r in (await conn.execute(_sql("PRAGMA table_info(content_items)"))).all()}
+            if "order_index" not in cols_ci:
+                await conn.execute(_sql("ALTER TABLE content_items ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0"))

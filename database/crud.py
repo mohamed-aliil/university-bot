@@ -1171,7 +1171,12 @@ async def update_folder_reply(folder_id: int, reply_text: str) -> bool:
 async def add_content_item(folder_id: int, title: str = None) -> ContentItem:
     clear_ai_context()
     async with async_session() as session:
-        ci = ContentItem(folder_id=folder_id, title=title)
+        max_ord = (
+            await session.execute(
+                select(func.coalesce(func.max(ContentItem.order_index), 0)).where(ContentItem.folder_id == folder_id)
+            )
+        ).scalar() or 0
+        ci = ContentItem(folder_id=folder_id, title=title, order_index=int(max_ord) + 1)
         session.add(ci)
         await session.commit()
         await session.refresh(ci)
@@ -1180,6 +1185,40 @@ async def add_content_item(folder_id: int, title: str = None) -> ContentItem:
         tree["items"].append(ci)
         _patch_materials_tree(tree)
     return ci
+
+
+async def reorder_content_items(folder_id: int, ordered_item_ids: list[int]) -> bool:
+    """Persist custom display order (1..N) for ContentItems inside a folder and patch cache."""
+    if not ordered_item_ids:
+        return False
+    clear_ai_context()
+    order_map = {item_id: idx for idx, item_id in enumerate(ordered_item_ids, 1)}
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(ContentItem).where(ContentItem.folder_id == folder_id)
+            )
+        ).scalars().all()
+        if not rows:
+            return False
+        next_idx = len(order_map) + 1
+        for row in rows:
+            if row.id in order_map:
+                row.order_index = order_map[row.id]
+            else:
+                row.order_index = next_idx
+                next_idx += 1
+        await session.commit()
+        updated_by_id = {row.id: row.order_index for row in rows}
+    tree = _materials_tree()
+    if tree is not None:
+        for it in tree["items"]:
+            if it.id in updated_by_id:
+                it.order_index = updated_by_id[it.id]
+        _patch_materials_tree(tree)
+    invalidate_cache_key("get_content_items", folder_id)
+    invalidate_cache("get_content_items")
+    return True
 
 
 async def remove_content_item(item_id: int) -> bool:
@@ -1218,7 +1257,9 @@ async def get_content_items(folder_id: int) -> list[ContentItem]:
 async def _get_content_items_cached(folder_id: int) -> list[ContentItem]:
     async with async_session() as session:
         result = await session.execute(
-            select(ContentItem).where(ContentItem.folder_id == folder_id).order_by(ContentItem.id)
+            select(ContentItem)
+            .where(ContentItem.folder_id == folder_id)
+            .order_by(ContentItem.order_index.asc(), ContentItem.id.asc())
         )
         return list(result.scalars().all())
 

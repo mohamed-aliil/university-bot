@@ -161,6 +161,7 @@ class ContentItem(Base):
     id = Column(Integer, primary_key=True)
     folder_id = Column(Integer, ForeignKey("folders.id", ondelete="CASCADE"), nullable=False)
     title = Column(String, nullable=True)
+    order_index = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=_utcnow)
 
 
