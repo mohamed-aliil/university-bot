@@ -19,10 +19,10 @@ logger = logging.getLogger(__name__)
 _last_prompt: dict[int, float] = {}
 _MAX_PROMPT_CACHE = 4000
 
-# Cache of required channels with a TTL (seconds) to avoid a DB hit per message
+# Cache of required channels with a TTL (seconds) — invalidated immediately on add/remove/update
 _channels_cache: list | None = None
 _channels_cache_time: float = 0.0
-_channels_cache_ttl = 60.0
+_channels_cache_ttl = 1800.0
 
 
 def invalidate_channels_cache() -> None:

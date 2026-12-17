@@ -4,7 +4,7 @@ from sqlalchemy import select, delete, func, text
 from config import settings
 from .database import async_session
 from services.ai_context import clear_ai_context
-from services.ttl_cache import ttl_cache, invalidate_cache, invalidate_cache_key, peek_cache, patch_cache
+from services.ttl_cache import ttl_cache, invalidate_cache, invalidate_cache_key, set_cache_key, peek_cache, patch_cache
 from .models import User, Message, Attachment, AutoReply, ReplyLog, Folder, ContentItem, ContentLink, MonitoredChannel, MutedUser, SentNews, AdminNotification, QAPair, PDFContext, Article, CoursePrerequisite, CourseAlias, AILog, ErrorLog, SheetIndex, _utcnow
 
 BOT_ACTIVE_FILE = Path(__file__).parent.parent / "data" / ".bot_active"
@@ -427,7 +427,7 @@ async def is_channel_verified(user_id: int) -> bool:
     return await _is_channel_verified_cached(user_id)
 
 
-@ttl_cache("is_channel_verified", ttl=300.0)
+@ttl_cache("is_channel_verified", ttl=1800.0)
 async def _is_channel_verified_cached(user_id: int) -> bool:
     try:
         async with async_session() as session:
@@ -444,8 +444,7 @@ async def _is_channel_verified_cached(user_id: int) -> bool:
         return False
 
 
-async def set_channel_verified(user_id: int) -> None:
-    invalidate_cache_key("is_channel_verified", user_id)
+async def _persist_channel_verified_db(user_id: int) -> None:
     try:
         async with async_session() as session:
             from .models import UserPreference
@@ -462,6 +461,15 @@ async def set_channel_verified(user_id: int) -> None:
             await session.commit()
     except Exception:
         pass
+
+
+async def set_channel_verified(user_id: int) -> None:
+    # Populate memory cache immediately (0ms) and persist to DB in background
+    set_cache_key("is_channel_verified", True, user_id)
+    try:
+        asyncio.get_running_loop().create_task(_persist_channel_verified_db(user_id))
+    except RuntimeError:
+        await _persist_channel_verified_db(user_id)
 
 
 def is_ai_hidden() -> bool:
@@ -481,7 +489,7 @@ async def get_user(user_id: int) -> User | None:
     return await _get_user_cached(user_id)
 
 
-@ttl_cache("get_user", ttl=180.0)
+@ttl_cache("get_user", ttl=600.0)
 async def _get_user_cached(user_id: int) -> User | None:
     async with async_session() as session:
         result = await session.execute(select(User).where(User.user_id == user_id))
@@ -489,14 +497,14 @@ async def _get_user_cached(user_id: int) -> User | None:
 
 
 async def create_user(user_id: int, full_name: str, username: str | None = None) -> User:
-    invalidate_cache_key("get_user", user_id)
     invalidate_cache("get_stats")
     async with async_session() as session:
         user = User(user_id=user_id, full_name=full_name, username=username)
         session.add(user)
         await session.commit()
         await session.refresh(user)
-        return user
+    set_cache_key("get_user", user, user_id)
+    return user
 
 
 ALLOWED_USER_UPDATE_FIELDS = {
@@ -538,6 +546,7 @@ async def update_user(user_id: int, **kwargs) -> User | None:
                 setattr(user, key, value)
             await session.commit()
             await session.refresh(user)
+            set_cache_key("get_user", user, user_id)
         return user
 
 
@@ -629,7 +638,7 @@ async def get_all_users() -> list[User]:
         return list(result.scalars().all())
 
 
-@ttl_cache("get_all_admins", ttl=120.0)
+@ttl_cache("get_all_admins", ttl=600.0)
 async def get_all_admins() -> list[User]:
     async with async_session() as session:
         result = await session.execute(select(User).where(User.is_admin == True))
@@ -810,7 +819,7 @@ async def get_all_autoreplies() -> list[AutoReply]:
     return await _get_all_autoreplies_cached()
 
 
-@ttl_cache("get_all_autoreplies", ttl=180.0)
+@ttl_cache("get_all_autoreplies", ttl=600.0)
 async def _get_all_autoreplies_cached() -> list[AutoReply]:
     async with async_session() as session:
         result = await session.execute(select(AutoReply))
@@ -1088,7 +1097,7 @@ async def get_folders(parent_id: int = None) -> list[Folder]:
     return await _get_folders_cached(parent_id)
 
 
-@ttl_cache("get_folders", ttl=8.0)
+@ttl_cache("get_folders", ttl=300.0)
 async def _get_folders_cached(parent_id: int = None) -> list[Folder]:
     async with async_session() as session:
         if parent_id is None:
@@ -1102,7 +1111,7 @@ async def get_folder(folder_id: int) -> Folder | None:
     return await _get_folder_cached(folder_id)
 
 
-@ttl_cache("get_folder", ttl=10.0)
+@ttl_cache("get_folder", ttl=300.0)
 async def _get_folder_cached(folder_id: int) -> Folder | None:
     async with async_session() as session:
         return await session.get(Folder, folder_id)
@@ -1205,7 +1214,7 @@ async def get_content_items(folder_id: int) -> list[ContentItem]:
     return await _get_content_items_cached(folder_id)
 
 
-@ttl_cache("get_content_items", ttl=8.0)
+@ttl_cache("get_content_items", ttl=300.0)
 async def _get_content_items_cached(folder_id: int) -> list[ContentItem]:
     async with async_session() as session:
         result = await session.execute(
@@ -1237,7 +1246,7 @@ async def get_content_links(content_item_id: int) -> list[ContentLink]:
     return await _get_content_links_cached(content_item_id)
 
 
-@ttl_cache("get_content_links", ttl=10.0)
+@ttl_cache("get_content_links", ttl=300.0)
 async def _get_content_links_cached(content_item_id: int) -> list[ContentLink]:
     async with async_session() as session:
         result = await session.execute(
@@ -1531,7 +1540,7 @@ async def get_all_qa() -> list[QAPair]:
     return await _get_all_qa_cached()
 
 
-@ttl_cache("get_all_qa", ttl=8.0)
+@ttl_cache("get_all_qa", ttl=300.0)
 async def _get_all_qa_cached() -> list[QAPair]:
     async with async_session() as session:
         result = await session.execute(select(QAPair).order_by(QAPair.created_at.desc()))
@@ -1611,7 +1620,7 @@ async def get_all_articles() -> list[Article]:
     return await _get_all_articles_cached()
 
 
-@ttl_cache("get_all_articles", ttl=8.0)
+@ttl_cache("get_all_articles", ttl=300.0)
 async def _get_all_articles_cached() -> list[Article]:
     async with async_session() as session:
         result = await session.execute(select(Article).order_by(Article.created_at.desc()))
@@ -1646,7 +1655,7 @@ async def get_all_prerequisites() -> list[CoursePrerequisite]:
     return await _get_all_prerequisites_cached()
 
 
-@ttl_cache("get_all_prerequisites", ttl=8.0)
+@ttl_cache("get_all_prerequisites", ttl=300.0)
 async def _get_all_prerequisites_cached() -> list[CoursePrerequisite]:
     async with async_session() as session:
         result = await session.execute(select(CoursePrerequisite).order_by(CoursePrerequisite.course_code))
@@ -1701,7 +1710,7 @@ async def get_all_aliases() -> list[CourseAlias]:
     return await _get_all_aliases_cached()
 
 
-@ttl_cache("get_all_aliases", ttl=8.0)
+@ttl_cache("get_all_aliases", ttl=300.0)
 async def _get_all_aliases_cached() -> list[CourseAlias]:
     async with async_session() as session:
         result = await session.execute(select(CourseAlias).order_by(CourseAlias.created_at))

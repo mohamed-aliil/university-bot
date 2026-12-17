@@ -104,13 +104,16 @@ async def on_startup(app: web.Application) -> None:
     # Pre-warm hot caches in the background so first users respond in ~0ms
     async def _warm_caches() -> None:
         try:
-            from database.crud import get_all_materials, get_unread_count, get_all_autoreplies
+            from database.crud import get_all_materials, get_unread_count, get_all_autoreplies, get_all_admins
             from database.quiz_crud import get_quiz_folders
+            from middlewares.subscription import _get_channels_cached
             await asyncio.gather(
                 get_all_materials(),
                 get_unread_count(),
                 get_all_autoreplies(),
+                get_all_admins(),
                 get_quiz_folders(None),
+                _get_channels_cached(),
                 return_exceptions=True,
             )
         except Exception:
@@ -121,7 +124,7 @@ async def on_startup(app: web.Application) -> None:
         from sqlalchemy import text as _sql
         from database.database import engine as _db_engine
         while True:
-            await asyncio.sleep(90)
+            await asyncio.sleep(45)
             try:
                 async with _db_engine.connect() as conn:
                     await conn.execute(_sql("SELECT 1"))
@@ -350,22 +353,33 @@ async def process_update(app, bot, dp, update, _t0) -> None:
                 logger.exception("Webhook error: %s", redact_sensitive_text(str(e)), extra={"skip_db_bridge": True})
                 await _report_error(bot, dp, update, e)
             return
+        slow_payload = None
         async with lock:
             try:
+                _t_exec = _time.perf_counter()
                 ai_before = LAST_AI_MS.get("ms", 0.0)
                 await dp.feed_update(bot, update)
-                ms = (_time.perf_counter() - _t0) * 1000
+                now_pc = _time.perf_counter()
+                ms = (now_pc - _t0) * 1000
+                exec_ms = (now_pc - _t_exec) * 1000
+                queue_ms = max(0.0, ms - exec_ms)
                 ai_after = LAST_AI_MS.get("ms", 0.0)
                 ai_ms = ai_after - ai_before
-                if ai_ms < 0 or ai_ms > ms:
-                    ai_ms = ai_after
+                if ai_ms < 0 or ai_ms > exec_ms:
+                    ai_ms = ai_after if ai_after <= exec_ms else 0.0
                 ai_model = LAST_AI_MS.get("model", "?")
-                logger.info("webhook update processed in %.0fms (AI: %.0fms, %s)", ms, ai_ms, ai_model)
-                if ms > _SLOW_MS:
-                    await _report_slow(bot, update, ms, ai_ms, ai_model)
+                logger.info(
+                    "webhook update processed in %.0fms (exec: %.0fms, queue: %.0fms, AI: %.0fms, %s)",
+                    ms, exec_ms, queue_ms, ai_ms, ai_model,
+                )
+                if exec_ms > _SLOW_MS:
+                    slow_payload = (exec_ms, ai_ms, ai_model)
             except Exception as e:
                 logger.exception("Webhook error: %s", redact_sensitive_text(str(e)), extra={"skip_db_bridge": True})
                 await _report_error(bot, dp, update, e)
+        if slow_payload is not None:
+            # Persist slow update log asynchronously OUTSIDE the per-chat lock so next tap is never delayed
+            asyncio.create_task(_report_slow(bot, update, *slow_payload))
 
 
 async def _report_error(bot, dp, update, e: Exception) -> None:

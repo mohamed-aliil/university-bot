@@ -1,3 +1,4 @@
+import asyncio
 import html as html_mod
 import logging
 from aiogram import Router, F
@@ -5,7 +6,7 @@ from aiogram.types import Message
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from keyboards.reply import main_keyboard, moderator_keyboard, admin_keyboard, super_admin_keyboard, admin_panel_keyboard
-from database.crud import get_or_create_user, is_admin_user, get_admin_permissions, get_unread_count
+from database.crud import get_user, get_or_create_user, is_admin_user, get_admin_permissions, get_unread_count
 from filters.admin import AdminFilter, UserModeAdminFilter, is_in_user_mode, set_user_mode
 from config import settings
 
@@ -56,11 +57,24 @@ async def start_handler(message: Message, state: FSMContext) -> None:
     try:
         await state.clear()
         user = message.from_user
-        await get_or_create_user(
-            user_id=user.id,
-            full_name=user.full_name or "بدون اسم",
-            username=user.username,
-        )
+        existing_user = await get_user(user.id)
+        if existing_user is None:
+            # New user: persist in background so /start responds instantly without waiting for DB INSERT+COMMIT
+            asyncio.create_task(
+                get_or_create_user(
+                    user_id=user.id,
+                    full_name=user.full_name or "بدون اسم",
+                    username=user.username,
+                )
+            )
+        elif existing_user.full_name != (user.full_name or "بدون اسم") or existing_user.username != user.username:
+            asyncio.create_task(
+                get_or_create_user(
+                    user_id=user.id,
+                    full_name=user.full_name or "بدون اسم",
+                    username=user.username,
+                )
+            )
 
         if not is_in_user_mode(user.id):
             is_super = user.id in settings.admin_ids
@@ -73,7 +87,7 @@ async def start_handler(message: Message, state: FSMContext) -> None:
                 await message.answer(welcome_text, reply_markup=await _admin_kb(user.id))
                 return
 
-            is_admin_db = await is_admin_user(user.id)
+            is_admin_db = bool(existing_user and existing_user.is_admin)
             if is_admin_db:
                 await message.answer(
                     f"أهلاً بك {html_mod.escape(user.full_name or '')} 🙋‍♂️\n\n"

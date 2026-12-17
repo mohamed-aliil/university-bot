@@ -64,6 +64,11 @@ def invalidate_cache_key(name: str, *args, **kwargs) -> None:
     _registry.pop((name, args, frozenset(kwargs.items())), None)
 
 
+def set_cache_key(name: str, value, *args, **kwargs) -> None:
+    """Directly populate/update a specific cache entry in memory (0 DB round-trips)."""
+    _registry[(name, args, frozenset(kwargs.items()))] = (time.monotonic(), value)
+
+
 def peek_cache(name: str):
     """Return the currently-cached value for the first entry named `name`
     (any args), or None when not cached."""
