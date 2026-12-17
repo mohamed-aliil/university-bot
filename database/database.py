@@ -45,7 +45,11 @@ async def init_db():
         if _url.startswith("postgresql+asyncpg"):
             await conn.execute(_sql("ALTER TABLE folders ADD COLUMN IF NOT EXISTS reply_text TEXT"))
             await conn.execute(_sql("ALTER TABLE content_items ADD COLUMN IF NOT EXISTS order_index INTEGER NOT NULL DEFAULT 0"))
+            await conn.execute(_sql("ALTER TABLE content_links ADD COLUMN IF NOT EXISTS order_index INTEGER NOT NULL DEFAULT 0"))
         else:
             cols_ci = {r[1] for r in (await conn.execute(_sql("PRAGMA table_info(content_items)"))).all()}
             if "order_index" not in cols_ci:
                 await conn.execute(_sql("ALTER TABLE content_items ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0"))
+            cols_cl = {r[1] for r in (await conn.execute(_sql("PRAGMA table_info(content_links)"))).all()}
+            if "order_index" not in cols_cl:
+                await conn.execute(_sql("ALTER TABLE content_links ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0"))

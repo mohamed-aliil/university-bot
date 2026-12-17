@@ -1272,7 +1272,18 @@ async def get_content_item(item_id: int) -> ContentItem | None:
 async def add_content_link(content_item_id: int, link: str, channel_username: str = None, channel_message_id: int = None) -> ContentLink:
     clear_ai_context()
     async with async_session() as session:
-        cl = ContentLink(content_item_id=content_item_id, link=link, channel_username=channel_username, channel_message_id=channel_message_id)
+        max_ord = (
+            await session.execute(
+                select(func.coalesce(func.max(ContentLink.order_index), 0)).where(ContentLink.content_item_id == content_item_id)
+            )
+        ).scalar() or 0
+        cl = ContentLink(
+            content_item_id=content_item_id,
+            link=link,
+            channel_username=channel_username,
+            channel_message_id=channel_message_id,
+            order_index=int(max_ord) + 1,
+        )
         session.add(cl)
         await session.commit()
         await session.refresh(cl)
@@ -1283,6 +1294,40 @@ async def add_content_link(content_item_id: int, link: str, channel_username: st
     return cl
 
 
+async def reorder_content_links(content_item_id: int, ordered_link_ids: list[int]) -> bool:
+    """Persist custom delivery order (1..N) for ContentLinks inside a ContentItem and patch cache."""
+    if not ordered_link_ids:
+        return False
+    clear_ai_context()
+    order_map = {link_id: idx for idx, link_id in enumerate(ordered_link_ids, 1)}
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(ContentLink).where(ContentLink.content_item_id == content_item_id)
+            )
+        ).scalars().all()
+        if not rows:
+            return False
+        next_idx = len(order_map) + 1
+        for row in rows:
+            if row.id in order_map:
+                row.order_index = order_map[row.id]
+            else:
+                row.order_index = next_idx
+                next_idx += 1
+        await session.commit()
+        updated_by_id = {row.id: row.order_index for row in rows}
+    tree = _materials_tree()
+    if tree is not None:
+        for ln in tree["links"]:
+            if ln.id in updated_by_id:
+                ln.order_index = updated_by_id[ln.id]
+        _patch_materials_tree(tree)
+    invalidate_cache_key("get_content_links", content_item_id)
+    invalidate_cache("get_content_links")
+    return True
+
+
 async def get_content_links(content_item_id: int) -> list[ContentLink]:
     return await _get_content_links_cached(content_item_id)
 
@@ -1291,7 +1336,9 @@ async def get_content_links(content_item_id: int) -> list[ContentLink]:
 async def _get_content_links_cached(content_item_id: int) -> list[ContentLink]:
     async with async_session() as session:
         result = await session.execute(
-            select(ContentLink).where(ContentLink.content_item_id == content_item_id).order_by(ContentLink.created_at)
+            select(ContentLink)
+            .where(ContentLink.content_item_id == content_item_id)
+            .order_by(ContentLink.order_index.asc(), ContentLink.id.asc())
         )
         return list(result.scalars().all())
 

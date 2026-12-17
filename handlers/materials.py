@@ -10,7 +10,7 @@ from database.crud import (
     add_content_item, remove_content_item, get_content_items, get_content_item,
     add_content_link, get_content_links, remove_content_link,
     update_content_item_title, rename_folder, get_all_materials,
-    reorder_content_items,
+    reorder_content_items, reorder_content_links,
     is_materials_active,
     save_admin_action,
     is_admin_user,
@@ -38,8 +38,8 @@ def content_edit_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="تغيير الاسم"), KeyboardButton(text="إضافة رابط")],
-            [KeyboardButton(text="حذف رابط"), KeyboardButton(text="حذف المحتوى")],
-            [KeyboardButton(text="رجوع")],
+            [KeyboardButton(text="ترتيب الروابط"), KeyboardButton(text="حذف رابط")],
+            [KeyboardButton(text="حذف المحتوى"), KeyboardButton(text="رجوع")],
         ],
         resize_keyboard=True,
     )
@@ -62,6 +62,7 @@ class EditContentState(StatesGroup):
     add_link = State()
     add_link_extra = State()
     delete_link = State()
+    reorder_links = State()
 
 
 def build_kb(folders: list, items: list) -> ReplyKeyboardMarkup:
@@ -548,7 +549,11 @@ async def reorder_items_open_cb(callback: CallbackQuery, state: FSMContext) -> N
     await callback.message.answer(
         f"ترتيب الشيتات داخل «{f.name if f else ''}»:\n\n"
         f"{listing}\n\n"
-        f"أرسل الأرقام بالترتيب الجديد مفصولة بمسافة (مثال: 3 1 2) أو اضغط رجوع للإلغاء:",
+        "طريقة الترتيب:\n"
+        "اكتب أرقام الشيتات بالترتيب الجديد الذي تريده مفصولة بمسافة في رسالة واحدة.\n"
+        "مثال: إذا أردت الثالث أولاً ثم الأول ثم الثاني اكتب:\n"
+        "3 1 2\n\n"
+        "(أو اضغط رجوع للإلغاء)",
         reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
         parse_mode=None,
     )
@@ -685,7 +690,7 @@ async def forward_item(user_id: int, item_id: int, bot) -> None:
         return
     links = sorted(
         (lnk for lnk in mats["links"] if lnk.content_item_id == item_id),
-        key=lambda l: l.id,
+        key=lambda l: (getattr(l, "order_index", 0) or 0, l.id),
     )
     if not links:
         await bot.send_message(chat_id=user_id, text="❌ لا توجد روابط لهذا المحتوى.")
@@ -858,6 +863,25 @@ async def edit_menu_handler(message: Message, state: FSMContext) -> None:
         await message.answer(
             "🔗 أرسل رابط المنشور (أو قم بتحويل المنشور / الاستبيان / الملف مباشرة من القناة إلى هنا):",
             reply_markup=cancel_inline_kb(),
+        )
+
+    elif text == "ترتيب الروابط":
+        links = await get_content_links(item_id)
+        if len(links) < 2:
+            await message.answer("يوجد أقل من رابطين للترتيب.", reply_markup=content_edit_kb())
+            return
+        listing = "\n".join(f"{idx}. {lnk.link}" for idx, lnk in enumerate(links, 1))
+        await state.set_state(EditContentState.reorder_links)
+        await message.answer(
+            f"ترتيب الروابط/الشيتات:\n\n"
+            f"{listing}\n\n"
+            "طريقة الترتيب:\n"
+            "اكتب أرقام الروابط بالترتيب الجديد الذي تريده مفصولة بمسافة في رسالة واحدة.\n"
+            "مثال: إذا أردت الرابع أولاً ثم الأول ثم الثاني ثم الثالث اكتب:\n"
+            "4 1 2 3\n\n"
+            "(أو اضغط رجوع للإلغاء)",
+            reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
+            parse_mode=None,
         )
 
     elif text == "حذف رابط":
@@ -1064,6 +1088,53 @@ async def edit_dellink_save(message: Message, state: FSMContext) -> None:
         t += f"{idx}. {lnk.link}\n"
     await state.set_state(MState.edit_menu)
     await message.answer(t, reply_markup=content_edit_kb())
+
+
+@router.message(EditContentState.reorder_links, PermissionFilter("can_manage"))
+async def edit_reorder_links_save(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    item_id = data.get("edit_item_id")
+    text = (message.text or "").strip()
+    if not item_id:
+        await state.set_state(MState.browsing)
+        await render_admin(message, data.get("folder_id"))
+        return
+    if text in ("رجوع", "🔙 رجوع"):
+        await state.set_state(MState.edit_menu)
+        await message.answer("تم العودة لقائمة تعديل المحتوى.", reply_markup=content_edit_kb())
+        return
+
+    links = await get_content_links(item_id)
+    n = len(links)
+    tokens = [t for t in re.split(r"[\s,،]+", text) if t]
+    try:
+        nums = [int(t) for t in tokens]
+    except ValueError:
+        await message.answer(f"أرسل أرقاماً فقط بين 1 و {n} مفصولة بمسافة (مثال: 2 1 3).")
+        return
+
+    if not nums or any(x < 1 or x > n for x in nums) or len(set(nums)) != len(nums):
+        await message.answer(f"تأكد أن الأرقام صحيحة وغير مكررة بين 1 و {n}.")
+        return
+
+    for x in range(1, n + 1):
+        if x not in nums:
+            nums.append(x)
+
+    ordered_ids = [links[x - 1].id for x in nums]
+    await reorder_content_links(item_id, ordered_ids)
+    await save_admin_action(
+        message.from_user.id,
+        message.from_user.full_name or "",
+        "reorder_links",
+        f"ترتيب روابط محتوى #{item_id}",
+    )
+    new_links = await get_content_links(item_id)
+    t = "تم حفظ الترتيب الجديد للروابط بنجاح:\n\n" + "\n".join(
+        f"{idx}. {lnk.link}" for idx, lnk in enumerate(new_links, 1)
+    )
+    await state.set_state(MState.edit_menu)
+    await message.answer(t, reply_markup=content_edit_kb(), parse_mode=None)
 
 
 # ─── Back ───

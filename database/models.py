@@ -172,6 +172,7 @@ class ContentLink(Base):
     link = Column(String, nullable=False)
     channel_username = Column(String, nullable=True)
     channel_message_id = Column(BigInteger, nullable=True)
+    order_index = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=_utcnow)
 
 
