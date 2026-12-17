@@ -1,5 +1,6 @@
 import asyncio
 import html as html_mod
+import json
 import logging
 import re
 from collections import OrderedDict
@@ -8,7 +9,12 @@ from typing import Any
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
 
-from database.crud import get_all_materials, update_content_link_target
+from database.crud import (
+    get_all_materials,
+    get_bot_setting,
+    set_bot_setting,
+    update_content_link_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +57,183 @@ _SUBSECTION_KEYWORDS = (
 )
 
 _WAREHOUSE_RUNNING: bool = False
+_WH_SETTING_KEY = "warehouse_config"
+_WH_CONFIG_CACHE: dict[str, Any] | None = None
+_LAST_HEADER_BY_THREAD: dict[tuple[int, int], tuple[str, str]] = {}
 
 
 def is_warehouse_running() -> bool:
     return _WAREHOUSE_RUNNING
+
+
+async def get_warehouse_config() -> dict[str, Any]:
+    global _WH_CONFIG_CACHE
+    if _WH_CONFIG_CACHE is not None:
+        return _WH_CONFIG_CACHE
+    raw = await get_bot_setting(_WH_SETTING_KEY)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                _WH_CONFIG_CACHE = {
+                    "chat_id": int(parsed["chat_id"]) if parsed.get("chat_id") is not None else None,
+                    "topics": {str(k): int(v) for k, v in (parsed.get("topics") or {}).items()},
+                }
+                return _WH_CONFIG_CACHE
+        except Exception:
+            pass
+    _WH_CONFIG_CACHE = {"chat_id": None, "topics": {}}
+    return _WH_CONFIG_CACHE
+
+
+async def save_warehouse_config(cfg: dict[str, Any]) -> None:
+    global _WH_CONFIG_CACHE
+    clean = {
+        "chat_id": int(cfg["chat_id"]) if cfg.get("chat_id") is not None else None,
+        "topics": {str(k): int(v) for k, v in (cfg.get("topics") or {}).items()},
+    }
+    _WH_CONFIG_CACHE = clean
+    await set_bot_setting(_WH_SETTING_KEY, json.dumps(clean, ensure_ascii=False))
+
+
+async def set_warehouse_chat(chat_id: int) -> dict[str, Any]:
+    cfg = await get_warehouse_config()
+    if cfg.get("chat_id") != int(chat_id):
+        cfg = {"chat_id": int(chat_id), "topics": {}}
+    await save_warehouse_config(cfg)
+    return cfg
+
+
+def _split_folder_names(names: list[str]) -> tuple[str, str]:
+    if not names:
+        return "مواد عامة", ""
+    sub_idx = len(names)
+    while sub_idx > 1 and _is_subsection_name(names[sub_idx - 1]):
+        sub_idx -= 1
+    topic_name = names[sub_idx - 1][:120]
+    subsection = " — ".join(names[sub_idx:])
+    return topic_name, subsection
+
+
+async def resolve_item_warehouse_path(item_id: int) -> tuple[str, str, str]:
+    """Return (topic_name, subsection, item_title) for a ContentItem from cached materials tree."""
+    mats = await get_all_materials()
+    item = next((i for i in mats["items"] if i.id == item_id), None)
+    if not item:
+        return "مواد عامة", "", "محتوى"
+    folders_by_id = {f.id: f for f in mats["folders"]}
+    chain = []
+    cur = item.folder_id
+    depth = 0
+    while cur is not None and depth < 12:
+        fo = folders_by_id.get(cur)
+        if not fo:
+            break
+        chain.append(fo)
+        cur = fo.parent_id
+        depth += 1
+    chain.reverse()
+    names = [f.name.strip() for f in chain if f.name and f.name.strip()]
+    topic_name, subsection = _split_folder_names(names)
+    return topic_name, subsection, (item.title or "محتوى").strip()
+
+
+async def _ensure_topic_id(bot: Bot, cfg: dict[str, Any], topic_name: str) -> int:
+    wh_chat_id = int(cfg["chat_id"])
+    existing = cfg.get("topics", {}).get(topic_name)
+    if existing:
+        return int(existing)
+    topic = await _call_with_flood_retry(
+        lambda tn=topic_name: bot.create_forum_topic(chat_id=wh_chat_id, name=tn)
+    )
+    tid = int(topic.message_thread_id)
+    cfg.setdefault("topics", {})[topic_name] = tid
+    await save_warehouse_config(cfg)
+    await asyncio.sleep(0.5)
+    return tid
+
+
+async def publish_message_to_warehouse(
+    bot: Bot,
+    message,
+    item_id: int,
+) -> tuple[str, str, int] | None:
+    """Copy a directly sent/forwarded sheet into the configured Warehouse Forum Supergroup,
+    creating/reusing the subject Topic and posting a clean header with subject/subsection/item name.
+    Returns (t_me_url, wh_chat_id_str, new_message_id) or None if warehouse is not configured."""
+    cfg = await get_warehouse_config()
+    wh_chat_id = cfg.get("chat_id")
+    if not wh_chat_id:
+        return None
+
+    # If the admin forwarded a message that is ALREADY from this exact warehouse group, keep its original link
+    fo = getattr(message, "forward_origin", None)
+    f_chat = getattr(fo, "chat", None) or getattr(message, "forward_from_chat", None)
+    if f_chat and getattr(f_chat, "id", None) == int(wh_chat_id):
+        return None
+
+    wh_chat_id = int(wh_chat_id)
+    wh_str = str(wh_chat_id)
+    short_cid = wh_str[4:] if wh_str.startswith("-100") else wh_str.lstrip("-")
+
+    topic_name, subsection, item_title = await resolve_item_warehouse_path(item_id)
+    thread_id = await _ensure_topic_id(bot, cfg, topic_name)
+
+    async def _send_to_thread(tid: int) -> int | None:
+        header_key = (subsection, item_title)
+        if _LAST_HEADER_BY_THREAD.get((wh_chat_id, tid)) != header_key:
+            header_text = (
+                f"📂 <b>{html_mod.escape(topic_name)}</b>"
+                + (f" | {html_mod.escape(subsection)}" if subsection else "")
+                + f"\n📄 <b>{html_mod.escape(item_title)}</b>"
+            )
+            await _call_with_flood_retry(
+                lambda h=header_text, t=tid: bot.send_message(
+                    chat_id=wh_chat_id,
+                    message_thread_id=t,
+                    text=h,
+                )
+            )
+            _LAST_HEADER_BY_THREAD[(wh_chat_id, tid)] = header_key
+            await asyncio.sleep(0.35)
+
+        try:
+            copied = await _call_with_flood_retry(
+                lambda t=tid: bot.copy_message(
+                    chat_id=wh_chat_id,
+                    message_thread_id=t,
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id,
+                )
+            )
+            return getattr(copied, "message_id", None)
+        except Exception:
+            fwd = await _call_with_flood_retry(
+                lambda t=tid: bot.forward_message(
+                    chat_id=wh_chat_id,
+                    message_thread_id=t,
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id,
+                )
+            )
+            return getattr(fwd, "message_id", None)
+
+    try:
+        new_mid = await _send_to_thread(thread_id)
+    except Exception as exc:
+        # If the topic was deleted manually in Telegram, recreate it once and retry
+        if "thread" in str(exc).lower() or "topic" in str(exc).lower():
+            cfg.get("topics", {}).pop(topic_name, None)
+            thread_id = await _ensure_topic_id(bot, cfg, topic_name)
+            new_mid = await _send_to_thread(thread_id)
+        else:
+            logger.warning("Auto-publish to warehouse failed for item %s: %s", item_id, exc)
+            return None
+
+    if not new_mid:
+        return None
+    new_url = f"https://t.me/c/{short_cid}/{thread_id}/{int(new_mid)}"
+    return new_url, wh_str, int(new_mid)
 
 
 def _is_subsection_name(name: str) -> bool:
@@ -187,6 +366,7 @@ async def export_materials_to_warehouse(
 
         wh_str = str(warehouse_chat_id)
         short_cid = wh_str[4:] if wh_str.startswith("-100") else wh_str.lstrip("-")
+        cfg = await set_warehouse_chat(warehouse_chat_id)
 
         total_topics = len(plan)
         total_links = sum(len(entry["links"]) for entries in plan.values() for entry in entries)
@@ -208,12 +388,10 @@ async def export_materials_to_warehouse(
                 links_skipped += sum(len(entry["links"]) for entry in entries)
                 continue
 
-            topic = await _call_with_flood_retry(
-                lambda tn=topic_name: bot.create_forum_topic(chat_id=warehouse_chat_id, name=tn)
-            )
-            thread_id = topic.message_thread_id
-            topics_created += 1
-            await asyncio.sleep(0.6)
+            had_topic = topic_name in cfg.get("topics", {})
+            thread_id = await _ensure_topic_id(bot, cfg, topic_name)
+            if not had_topic:
+                topics_created += 1
 
             last_subsection = None
             for entry in entries:
@@ -299,7 +477,7 @@ async def export_materials_to_warehouse(
                     if new_mid:
                         links_copied += 1
                         if update_db_links:
-                            new_url = f"https://t.me/c/{short_cid}/{new_mid}"
+                            new_url = f"https://t.me/c/{short_cid}/{thread_id}/{new_mid}"
                             ok_upd = await update_content_link_target(lnk.id, new_url, wh_str, int(new_mid))
                             if ok_upd:
                                 links_updated += 1

@@ -794,19 +794,9 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
         mid_store = None
         url_store = None
 
-        if f_chat and f_mid:
-            uname = getattr(f_chat, "username", None)
-            raw_cid = str(f_chat.id)
-            if uname:
-                url_store = f"https://t.me/{uname}/{f_mid}"
-                ch_store = f"@{uname}"
-            else:
-                short_id = raw_cid[4:] if raw_cid.startswith("-100") else raw_cid.lstrip("-")
-                url_store = f"https://t.me/c/{short_id}/{f_mid}"
-                ch_store = raw_cid
-            mid_store = int(f_mid)
-        elif (
-            fo is not None
+        has_media_or_fwd = bool(
+            (f_chat and f_mid)
+            or fo is not None
             or message.poll
             or message.document
             or message.photo
@@ -815,12 +805,38 @@ async def _extract_and_save_forwarded_message(message: Message, item_id: int) ->
             or message.voice
             or message.animation
             or message.sticker
-        ):
-            # Message (e.g., Poll, file, or forwarded item without public channel ID) resides in this chat
-            ch_store = f"chat:{message.chat.id}"
-            mid_store = int(message.message_id)
-            kind = "استبيان" if message.poll else ("ملف" if message.document else "منشور")
-            url_store = f"📌 {kind} محوّل (#{message.message_id})"
+        )
+        if not has_media_or_fwd:
+            return False
+
+        # Auto-publish directly into the configured Warehouse Forum Supergroup (e.g. شيتات نافذى)
+        # under the subject's Topic with a clean folder/item header, and store the real t.me/c/... link!
+        try:
+            from services.warehouse import publish_message_to_warehouse
+            published = await publish_message_to_warehouse(message.bot, message, item_id)
+            if published:
+                url_store, ch_store, mid_store = published
+        except Exception as pub_err:
+            logger.warning("Warehouse auto-publish fallback: %s", pub_err)
+
+        if not ch_store or not mid_store:
+            if f_chat and f_mid:
+                uname = getattr(f_chat, "username", None)
+                raw_cid = str(f_chat.id)
+                if uname:
+                    url_store = f"https://t.me/{uname}/{f_mid}"
+                    ch_store = f"@{uname}"
+                else:
+                    short_id = raw_cid[4:] if raw_cid.startswith("-100") else raw_cid.lstrip("-")
+                    url_store = f"https://t.me/c/{short_id}/{f_mid}"
+                    ch_store = raw_cid
+                mid_store = int(f_mid)
+            else:
+                # Fallback if no warehouse is configured yet
+                ch_store = f"chat:{message.chat.id}"
+                mid_store = int(message.message_id)
+                kind = "استبيان" if message.poll else ("ملف" if message.document else "منشور")
+                url_store = f"📌 {kind} محوّل (#{message.message_id})"
 
         if not ch_store or not mid_store:
             return False
@@ -1210,6 +1226,7 @@ async def warehouse_export_receive_target(message: Message, state: FSMContext) -
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✅ نسخ وتحديث روابط البوت للمستودع", callback_data=f"wh_go:{chat.id}:1")],
         [InlineKeyboardButton(text="📋 نسخ فقط (بدون تغيير الروابط الحالية)", callback_data=f"wh_go:{chat.id}:0")],
+        [InlineKeyboardButton(text="🔗 ربط كمستودع رفع تلقائي فقط (بدون ترحيل)", callback_data=f"wh_bind:{chat.id}")],
         [InlineKeyboardButton(text="إلغاء", callback_data="wh_cancel")],
     ])
     est_min = max(1, round((total_links * 3.2) / 60))
@@ -1230,6 +1247,23 @@ async def warehouse_export_cancel_cb(callback: CallbackQuery, state: FSMContext)
     await state.clear()
     await callback.message.edit_text("✅ تم إلغاء الترحيل.")
     await callback.answer()
+
+
+@router.callback_query(OwnerFilter(), F.data.startswith("wh_bind:"))
+async def warehouse_bind_only_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    from services.warehouse import set_warehouse_chat
+    parts = callback.data.split(":")
+    if len(parts) != 2:
+        await callback.answer()
+        return
+    wh_chat_id = int(parts[1])
+    await set_warehouse_chat(wh_chat_id)
+    await state.clear()
+    await callback.answer("تم ربط المستودع بنجاح!")
+    await callback.message.edit_text(
+        "✅ تم ربط المجموعة كمستودع تلقائي للبوت بنجاح!\n\n"
+        "الآن أي شيت أو ملف ترسله أو تحوّله للبوت داخل «إدارة المواد» سيتم نشره تلقائياً في موضوع المادة المناسب مع كتابة اسم المادة والقسم والمحتوى، وحفظ رابطه الفعلي مباشرة."
+    )
 
 
 @router.callback_query(OwnerFilter(), F.data.startswith("wh_go:"))
