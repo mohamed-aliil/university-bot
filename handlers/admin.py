@@ -991,7 +991,7 @@ async def back_to_main(message: Message, state: FSMContext) -> None:
         await state.set_state(MState.edit_menu)
         await message.answer("تم العودة لقائمة تعديل المحتوى.", reply_markup=content_edit_kb())
         return
-    if cur in ("MState:add_item_title", "MState:bulk_forward_items", "MState:add_folder", "MState:deleting", "MState:edit_menu", "MState:rename_folder", "MState:edit_folder_reply", "MState:reorder_fast"):
+    if cur in ("MState:add_item_title", "MState:bulk_forward_items", "MState:add_folder", "MState:deleting", "MState:edit_menu", "MState:rename_folder", "MState:edit_folder_reply", "MState:reorder_fast", "MState:reorder_folders"):
         from handlers.materials import MState, render_admin, _BULK_FOLDER_BUFFERS
         old = _BULK_FOLDER_BUFFERS.pop(message.from_user.id, None)
         if old and old.get("task") and not old["task"].done():

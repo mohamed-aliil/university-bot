@@ -1057,7 +1057,14 @@ def _folder_ids_subtree(folder_id: int, tree: dict) -> set[int]:
 async def add_folder(name: str, parent_id: int = None) -> Folder:
     clear_ai_context()
     async with async_session() as session:
-        f = Folder(name=name, parent_id=parent_id)
+        if parent_id is None:
+            cond = Folder.parent_id.is_(None)
+        else:
+            cond = Folder.parent_id == parent_id
+        max_ord = (
+            await session.execute(select(func.coalesce(func.max(Folder.order_index), 0)).where(cond))
+        ).scalar() or 0
+        f = Folder(name=name, parent_id=parent_id, order_index=int(max_ord) + 1)
         session.add(f)
         await session.commit()
         await session.refresh(f)
@@ -1065,7 +1072,39 @@ async def add_folder(name: str, parent_id: int = None) -> Folder:
     if tree is not None:
         tree["folders"].append(f)
         _patch_materials_tree(tree)
+    invalidate_cache("get_folders")
     return f
+
+
+async def reorder_folders(parent_id: int | None, ordered_folder_ids: list[int]) -> bool:
+    """Persist custom display order (1..N) for Folders at any level (root or inside a parent) and patch cache."""
+    if not ordered_folder_ids:
+        return False
+    clear_ai_context()
+    order_map = {fid: idx for idx, fid in enumerate(ordered_folder_ids, 1)}
+    async with async_session() as session:
+        cond = Folder.parent_id.is_(None) if parent_id is None else (Folder.parent_id == parent_id)
+        rows = (await session.execute(select(Folder).where(cond))).scalars().all()
+        if not rows:
+            return False
+        next_idx = len(order_map) + 1
+        for row in rows:
+            if row.id in order_map:
+                row.order_index = order_map[row.id]
+            else:
+                row.order_index = next_idx
+                next_idx += 1
+        await session.commit()
+        updated_by_id = {row.id: row.order_index for row in rows}
+    tree = _materials_tree()
+    if tree is not None:
+        for f in tree["folders"]:
+            if f.id in updated_by_id:
+                f.order_index = updated_by_id[f.id]
+        _patch_materials_tree(tree)
+    invalidate_cache("get_folders")
+    invalidate_cache("get_folder")
+    return True
 
 
 async def remove_folder(folder_id: int) -> bool:
@@ -1101,9 +1140,9 @@ async def get_folders(parent_id: int = None) -> list[Folder]:
 async def _get_folders_cached(parent_id: int = None) -> list[Folder]:
     async with async_session() as session:
         if parent_id is None:
-            result = await session.execute(select(Folder).where(Folder.parent_id.is_(None)).order_by(Folder.name))
+            result = await session.execute(select(Folder).where(Folder.parent_id.is_(None)).order_by(Folder.order_index, Folder.id))
         else:
-            result = await session.execute(select(Folder).where(Folder.parent_id == parent_id).order_by(Folder.name))
+            result = await session.execute(select(Folder).where(Folder.parent_id == parent_id).order_by(Folder.order_index, Folder.id))
         return list(result.scalars().all())
 
 

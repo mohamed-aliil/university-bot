@@ -11,7 +11,7 @@ from database.crud import (
     add_content_item, remove_content_item, get_content_items, get_content_item,
     add_content_link, get_content_links, remove_content_link,
     update_content_item_title, rename_folder, get_all_materials,
-    reorder_content_items, reorder_content_links,
+    reorder_content_items, reorder_content_links, reorder_folders,
     is_materials_active,
     save_admin_action,
     is_admin_user,
@@ -56,6 +56,7 @@ class MState(StatesGroup):
     rename_folder = State()
     edit_folder_reply = State()
     reorder_fast = State()
+    reorder_folders = State()
     warehouse_target = State()
 
 
@@ -128,15 +129,25 @@ async def render_admin(message: Message, folder_id: int = None) -> None:
             [InlineKeyboardButton(text="تعديل الاسم", callback_data=f"rename_folder:{folder_id}"),
              InlineKeyboardButton(text="تعديل الرد", callback_data=f"edit_folder_reply:{folder_id}")],
         ]
+        reorder_row = []
+        if len(folders) >= 2:
+            reorder_row.append(InlineKeyboardButton(text="ترتيب المجلدات", callback_data=f"reorder_folders:{folder_id}"))
         if len(items) >= 2:
-            inline_rows.append([
-                InlineKeyboardButton(text="ترتيب الشيتات", callback_data=f"reorder_items:{folder_id}")
-            ])
+            reorder_row.append(InlineKeyboardButton(text="ترتيب الشيتات", callback_data=f"reorder_items:{folder_id}"))
+        if reorder_row:
+            inline_rows.append(reorder_row)
         rename_kb = InlineKeyboardMarkup(inline_keyboard=inline_rows)
         await message.answer(msg, reply_markup=rename_kb, parse_mode=None)
         await message.answer("─" * 5, reply_markup=build_kb(folders, items), parse_mode=None)
     else:
-        await message.answer("📚 المواد:", reply_markup=build_kb(folders, []))
+        if len(folders) >= 2:
+            root_inline = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="ترتيب المجلدات", callback_data="reorder_folders:root")
+            ]])
+            await message.answer("📚 المواد:", reply_markup=root_inline)
+            await message.answer("─" * 5, reply_markup=build_kb(folders, []), parse_mode=None)
+        else:
+            await message.answer("📚 المواد:", reply_markup=build_kb(folders, []))
 
 
 @router.message(SuperAdminFilter(), F.text == "إعدادات المواد")
@@ -600,6 +611,70 @@ async def reorder_items_fast_save(message: Message, state: FSMContext) -> None:
     await message.answer("تم حفظ الترتيب الجديد بنجاح.")
     await state.set_state(MState.browsing)
     await render_admin(message, folder_id)
+
+
+# ─── Reorder folders at any level (root semesters/subjects or inside any parent folder) ───
+
+@router.callback_query(PermissionFilter("can_manage"), F.data.startswith("reorder_folders:"))
+async def reorder_folders_open_cb(callback: CallbackQuery, state: FSMContext) -> None:
+    raw_pid = callback.data.split(":", 1)[1]
+    parent_id = None if raw_pid == "root" else int(raw_pid)
+    folders, _, pf = await _tree_view(parent_id)
+    if len(folders) < 2:
+        await callback.answer("يوجد أقل من مجلدين للترتيب هنا.", show_alert=True)
+        return
+    listing = "\n".join(f"{i}. {f.name}" for i, f in enumerate(folders, 1))
+    scope_name = f"«{pf.name}»" if pf else "القائمة الرئيسية للمواد"
+    await state.update_data(reorder_parent_id=parent_id, folder_id=parent_id)
+    await state.set_state(MState.reorder_folders)
+    await callback.message.answer(
+        f"ترتيب المجلدات داخل {scope_name}:\n\n"
+        f"{listing}\n\n"
+        "طريقة الترتيب:\n"
+        "اكتب أرقام المجلدات بالترتيب الجديد الذي تريده مفصولة بمسافة في رسالة واحدة.\n"
+        "مثال: إذا أردت الثالث أولاً ثم الأول ثم الثاني اكتب:\n"
+        "3 1 2\n\n"
+        "(أو اضغط رجوع للإلغاء)",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="رجوع")]], resize_keyboard=True),
+        parse_mode=None,
+    )
+    await callback.answer()
+
+
+@router.message(MState.reorder_folders, PermissionFilter("can_manage"))
+async def reorder_folders_fast_save(message: Message, state: FSMContext) -> None:
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    parent_id = data.get("reorder_parent_id")
+    if text in ("رجوع", "🔙 رجوع"):
+        await state.set_state(MState.browsing)
+        await render_admin(message, parent_id)
+        return
+
+    folders, _, _ = await _tree_view(parent_id)
+    n = len(folders)
+    tokens = [t for t in re.split(r"[\s,،]+", text) if t]
+    try:
+        nums = [int(t) for t in tokens]
+    except ValueError:
+        await message.answer(f"أرسل أرقاماً فقط بين 1 و {n} مفصولة بمسافة (مثال: 2 1 3).")
+        return
+
+    if not nums or any(x < 1 or x > n for x in nums) or len(set(nums)) != len(nums):
+        await message.answer(f"تأكد أن الأرقام صحيحة وغير مكررة بين 1 و {n}.")
+        return
+
+    for x in range(1, n + 1):
+        if x not in nums:
+            nums.append(x)
+
+    ordered_ids = [folders[x - 1].id for x in nums]
+    await reorder_folders(parent_id, ordered_ids)
+    scope_lbl = f"مجلد #{parent_id}" if parent_id else "المجلدات الرئيسية"
+    await save_admin_action(message.from_user.id, message.from_user.full_name or "", "reorder_folders", f"ترتيب {scope_lbl}")
+    await message.answer("تم حفظ ترتيب المجلدات الجديد بنجاح.")
+    await state.set_state(MState.browsing)
+    await render_admin(message, parent_id)
 
 
 @router.callback_query(PermissionFilter("can_manage"), F.data.startswith("confirm_delete_item:"))
@@ -1331,7 +1406,10 @@ async def _tree_view(folder_id: int | None) -> tuple[list, list, object | None]:
     """One bulk fetch (cached): returns (folders, items, folder) for nav."""
     from database.crud import get_all_materials
     data = await get_all_materials()
-    folders = [f for f in data["folders"] if f.parent_id == folder_id]
+    folders = sorted(
+        (f for f in data["folders"] if f.parent_id == folder_id),
+        key=lambda x: (getattr(x, "order_index", 0) or 0, x.id),
+    )
     items = (
         sorted(
             (i for i in data["items"] if i.folder_id == folder_id),

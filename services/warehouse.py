@@ -304,10 +304,10 @@ def _build_export_plan(mats: dict) -> OrderedDict[str, list[dict[str, Any]]]:
         chain.reverse()
         return chain
 
-    # Sort items by folder hierarchy then custom item order_index & id
+    # Sort items by folder hierarchy (respecting custom folder order_index) then custom item order_index & id
     def _item_sort_key(it):
         chain = _folder_chain(it.folder_id)
-        f_key = tuple(f.id for f in chain)
+        f_key = tuple((getattr(f, "order_index", 0) or 0, f.id) for f in chain)
         return (f_key, getattr(it, "order_index", 0) or 0, it.id)
 
     sorted_items = sorted(mats["items"], key=_item_sort_key)

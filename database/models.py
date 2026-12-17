@@ -153,6 +153,7 @@ class Folder(Base):
     name = Column(String, nullable=False)
     # Custom reply text shown when someone opens this folder (student/admin)
     reply_text = Column(Text, nullable=True)
+    order_index = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=_utcnow)
 
 
