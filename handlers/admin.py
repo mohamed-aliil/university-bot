@@ -14,7 +14,7 @@ from database.crud import (
     ban_user, unban_user, get_user, set_admin, get_all_admins,
     unban_all_users, add_autoreply, remove_autoreply, get_all_autoreplies,
     set_permission, get_admin_permissions, get_all_users, get_stats,
-    get_unread_messages, get_user_messages, mark_message_read,
+    get_unread_messages, get_user_messages, mark_message_read, mark_user_messages_read,
     save_reply_log, save_admin_action,
     cleanup_old_data, get_db_table_stats, _fmt_size,
     is_ai_active, set_ai_active, is_ai_hidden, set_ai_hidden,
@@ -305,7 +305,13 @@ async def reply_to_user(callback: CallbackQuery, state: FSMContext) -> None:
             return
 
     await state.set_state(ReplyState.waiting_for_reply)
-    await state.update_data(reply_user_id=user_id, reply_user_name=user_name)
+    await state.update_data(
+        reply_user_id=user_id,
+        reply_user_name=user_name,
+        reply_msg_id=None,
+        notif_chat_id=callback.message.chat.id if callback.message else None,
+        notif_msg_id=callback.message.message_id if callback.message else None,
+    )
     kb = await quick_reply_keyboard()
     await callback.message.answer(
         f"💬 اختر رداً سريعاً للمستخدم {user_name} أو اكتب رداً مخصصاً:",
@@ -335,6 +341,7 @@ async def ban_user_handler(callback: CallbackQuery) -> None:
     user = await get_user(user_id)
     user_name = user.full_name if user else str(user_id)
     if success:
+        await mark_user_messages_read(user_id)
         await save_admin_action(
             admin_id=admin_id,
             admin_name=callback.from_user.full_name or "مشرف",
@@ -391,11 +398,12 @@ async def unban_user_inline_handler(callback: CallbackQuery) -> None:
 async def ignore_user_handler(callback: CallbackQuery) -> None:
     _, user_id = callback.data.split(":", 1)
     user_id = int(user_id)
+    await mark_user_messages_read(user_id)
     try:
         await callback.message.delete()
     except Exception:
         pass
-    await callback.answer()
+    await callback.answer("✅ تم حذف الرسالة من البريد.")
 
 
 @router.callback_query(PermissionFilter("can_ban"), F.data.startswith("mute:"))
@@ -404,6 +412,7 @@ async def mute_user_notifications_handler(callback: CallbackQuery) -> None:
     _, user_id = callback.data.split(":", 1)
     user_id = int(user_id)
     await mute_fn(user_id, muted=True)
+    await mark_user_messages_read(user_id)
     try:
         await callback.message.delete()
     except Exception:
@@ -428,6 +437,7 @@ async def forward_to_channel_handler(callback: CallbackQuery) -> None:
 
     try:
         await _publish_msg_to_channel(callback.bot, channel_id, user_messages[0])
+        await mark_user_messages_read(user_id)
         await save_admin_action(
             admin_id=callback.from_user.id,
             admin_name=callback.from_user.full_name or "مشرف",
@@ -465,6 +475,15 @@ async def quick_reply_handler(callback: CallbackQuery, state: FSMContext) -> Non
             await mark_message_read(rmid)
             from handlers.messages import _release_message_lock
             await _release_message_lock(rmid)
+        else:
+            await mark_user_messages_read(user_id)
+            notif_cid = data.get("notif_chat_id")
+            notif_mid = data.get("notif_msg_id")
+            if notif_cid and notif_mid:
+                try:
+                    await callback.bot.delete_message(chat_id=notif_cid, message_id=notif_mid)
+                except Exception:
+                    pass
         await save_reply_log(
             user_id=user_id,
             user_name=user_name,
@@ -591,12 +610,21 @@ async def send_reply_to_user(message: Message, state: FSMContext) -> None:
         else:
             await message.bot.send_message(chat_id=reply_user_id, text=reply_text or " ")
 
-        # Mark message read and release lock only after reply succeeds
+        # Mark message(s) read and release lock only after reply succeeds
         rmid = data.get("reply_msg_id")
         if rmid:
             await mark_message_read(rmid)
             from handlers.messages import _release_message_lock
             await _release_message_lock(rmid)
+        else:
+            await mark_user_messages_read(reply_user_id)
+            notif_cid = data.get("notif_chat_id")
+            notif_mid = data.get("notif_msg_id")
+            if notif_cid and notif_mid:
+                try:
+                    await message.bot.delete_message(chat_id=notif_cid, message_id=notif_mid)
+                except Exception:
+                    pass
 
         # Save reply log
         user_msgs = await get_user_messages(reply_user_id)
@@ -2735,6 +2763,7 @@ async def pubpick_cb(callback: CallbackQuery, state: FSMContext) -> None:
                 await callback.answer("❌ لا توجد رسائل لهذا المستخدم.", show_alert=True)
                 return
             await _publish_msg_to_channel(callback.bot, channel_id, msgs[0])
+            await mark_user_messages_read(int(ident))
             await save_admin_action(
                 admin_id=callback.from_user.id,
                 admin_name=callback.from_user.full_name or "مشرف",
